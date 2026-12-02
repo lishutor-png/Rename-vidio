@@ -47,4 +47,6 @@
     <string name="empty_tags_desc">Buat tag penamaan video pertama Anda. Tag tersimpan permanen di perangkat dan tidak mengubah file video asli.</string>
     <string name="player_error_title">Video Tidak Dapat Diputar</string>
     <string name="player_error_desc">Format codec video tidak didukung oleh perangkat ini atau akses file terputus.</string>
+    <string name="quick_preview_title">Pratinjau Cepat Video</string>
+    <string name="quick_preview_empty_hint">Ketuk thumbnail atau tombol Pratinjau pada video di bawah untuk memutar cepat di sini.</string>
 </resources>

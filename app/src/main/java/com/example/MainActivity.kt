@@ -1,7 +1,7 @@
 package com.example
 
-import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -120,6 +120,15 @@ fun LishNameVidioApp(
     }
   }
 
+  val navigateToPlayer: (com.example.model.VideoItem) -> Unit = { video ->
+    val encodedUri = encodePlayerNavArg(video.uriString)
+    val encodedTitle = encodePlayerNavArg(video.name)
+    val encodedFormat = encodePlayerNavArg(video.formatLabel)
+    navController.navigate(
+      "player?$ARG_VIDEO_URI=$encodedUri&$ARG_VIDEO_TITLE=$encodedTitle&$ARG_VIDEO_FORMAT=$encodedFormat"
+    )
+  }
+
   BoxWithConstraints(
     modifier = Modifier
       .fillMaxSize()
@@ -170,14 +179,7 @@ fun LishNameVidioApp(
                 onSearchQueryChanged = viewModel::onSearchQueryChanged,
                 onSortFieldSelected = viewModel::onSortFieldSelected,
                 onViewModeSelected = viewModel::onViewModeSelected,
-                onPlayVideo = { video ->
-                  val encodedUri = Uri.encode(video.uriString)
-                  val encodedTitle = Uri.encode(video.name)
-                  val encodedFormat = Uri.encode(video.formatLabel)
-                  navController.navigate(
-                    "player?$ARG_VIDEO_URI=$encodedUri&$ARG_VIDEO_TITLE=$encodedTitle&$ARG_VIDEO_FORMAT=$encodedFormat"
-                  )
-                },
+                onPlayVideo = navigateToPlayer,
                 onToggleLocalStatus = { video ->
                   viewModel.toggleLocalProcessedStatus(video.uriString)
                 },
@@ -218,14 +220,7 @@ fun LishNameVidioApp(
                 onConfirmSequentialRenumber = viewModel::confirmAndExecuteSequentialRenumber,
                 onDismissRenumberFlow = viewModel::dismissRenumberFlow,
                 onPickFolder = { folderPickerLauncher.launch(null) },
-                onPlayVideo = { video ->
-                  val encodedUri = Uri.encode(video.uriString)
-                  val encodedTitle = Uri.encode(video.name)
-                  val encodedFormat = Uri.encode(video.formatLabel)
-                  navController.navigate(
-                    "player?$ARG_VIDEO_URI=$encodedUri&$ARG_VIDEO_TITLE=$encodedTitle&$ARG_VIDEO_FORMAT=$encodedFormat"
-                  )
-                },
+                onPlayVideo = navigateToPlayer,
                 onGoToTagsTab = { navigateTopLevel(ROUTE_TAGS) },
                 onGoToVideosTab = { navigateTopLevel(ROUTE_HOME) },
                 onDismissBanner = viewModel::dismissBanner,
@@ -253,19 +248,22 @@ fun LishNameVidioApp(
               route = ROUTE_PLAYER,
               arguments = listOf(
                 navArgument(ARG_VIDEO_URI) { type = NavType.StringType; defaultValue = "" },
-                navArgument(ARG_VIDEO_TITLE) { type = NavType.StringType; defaultValue = "Video" },
-                navArgument(ARG_VIDEO_FORMAT) { type = NavType.StringType; defaultValue = "MP4" },
+                navArgument(ARG_VIDEO_TITLE) { type = NavType.StringType; defaultValue = "" },
+                navArgument(ARG_VIDEO_FORMAT) { type = NavType.StringType; defaultValue = "" },
               ),
             ) { backStackEntry ->
-              val videoUri = Uri.decode(backStackEntry.arguments?.getString(ARG_VIDEO_URI).orEmpty())
-              val videoTitle = Uri.decode(backStackEntry.arguments?.getString(ARG_VIDEO_TITLE).orEmpty())
-              val videoFormat = Uri.decode(backStackEntry.arguments?.getString(ARG_VIDEO_FORMAT).orEmpty())
+              val videoUri = decodePlayerNavArg(backStackEntry.arguments?.getString(ARG_VIDEO_URI).orEmpty())
+              val videoTitle = decodePlayerNavArg(backStackEntry.arguments?.getString(ARG_VIDEO_TITLE).orEmpty())
+                .ifBlank { "Video" }
+              val videoFormat = decodePlayerNavArg(backStackEntry.arguments?.getString(ARG_VIDEO_FORMAT).orEmpty())
+                .ifBlank { "MP4" }
 
               VideoPlayerScreen(
                 videoUriString = videoUri,
                 videoTitle = videoTitle,
                 videoFormat = videoFormat,
                 onBack = { navController.popBackStack() },
+                activeFolderTreeUriString = uiState.folderInfo?.treeUriString,
               )
             }
           }
@@ -479,4 +477,26 @@ private fun LishNavigationRail(
       ),
     )
   }
+}
+
+private fun encodePlayerNavArg(value: String): String {
+  if (value.isEmpty()) return ""
+  return Base64.encodeToString(
+    value.toByteArray(Charsets.UTF_8),
+    Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+  )
+}
+
+private fun decodePlayerNavArg(encoded: String): String {
+  if (encoded.isBlank()) return ""
+  if (encoded.startsWith("content://") || encoded.startsWith("file://")) return encoded
+  return runCatching {
+    String(
+      Base64.decode(
+        encoded,
+        Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+      ),
+      Charsets.UTF_8,
+    )
+  }.getOrDefault(encoded)
 }

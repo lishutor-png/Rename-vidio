@@ -34,8 +34,12 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DragHandle
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Label
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.SwapVert
@@ -82,6 +86,7 @@ import com.example.model.TagItem
 import com.example.model.VideoItem
 import com.example.ui.MainUiState
 import com.example.ui.components.PreserveModePromptDialog
+import com.example.ui.components.QuickReorderVideoPreviewCard
 import com.example.ui.components.RenumberConflictDialog
 import com.example.ui.components.RenumberPreparingDialog
 import com.example.ui.components.RenumberPreviewDialog
@@ -127,6 +132,8 @@ fun ReorderScreen(
   modifier: Modifier = Modifier,
 ) {
   var showPreserveModePrompt by remember { mutableStateOf(false) }
+  var previewVideoKey by remember { mutableStateOf<String?>(null) }
+  var showOptionsWhilePreviewing by remember { mutableStateOf(false) }
   val listState = rememberLazyListState()
   var draggingKey by remember { mutableStateOf<String?>(null) }
   var dragOffsetY by remember { mutableFloatStateOf(0f) }
@@ -134,6 +141,10 @@ fun ReorderScreen(
   val currentVideos by rememberUpdatedState(uiState.reorderVideos)
   val currentSelectedTag = remember(uiState.allTags, uiState.reorderSelectedTagId) {
     uiState.allTags.firstOrNull { it.id == uiState.reorderSelectedTagId }
+  }
+  val selectedPreviewVideo = remember(uiState.reorderVideos, previewVideoKey) {
+    val activeKey = previewVideoKey ?: return@remember null
+    uiState.reorderVideos.firstOrNull { (it.internalVideoId ?: it.uriString) == activeKey }
   }
 
   // Gentle auto-scroll when user drags near top/bottom edges of the LazyColumn
@@ -189,33 +200,38 @@ fun ReorderScreen(
       .background(NavyVoid),
     contentAlignment = Alignment.TopCenter,
   ) {
+    val compactPreviewScreen = maxHeight < 680.dp && selectedPreviewVideo != null
+    val showExpandedReorderOptions = !compactPreviewScreen || showOptionsWhilePreviewing
+
     Column(
       modifier = Modifier
         .fillMaxSize()
         .widthIn(max = 1040.dp)
         .padding(horizontal = 16.dp),
-      verticalArrangement = Arrangement.spacedBy(10.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      // Header
+      // Compact Header
       Row(
         modifier = Modifier
           .fillMaxWidth()
-          .padding(top = 14.dp),
+          .padding(top = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
       ) {
         Column(modifier = Modifier.weight(1f)) {
           Text(
             text = stringResource(R.string.nav_reorder),
-            style = MaterialTheme.typography.headlineMedium,
+            style = MaterialTheme.typography.headlineSmall,
             color = TextWhite,
             modifier = Modifier.testTag("reorder_screen_title"),
           )
-          Text(
-            text = "Tekan & tahan atau seret ikon pegangan untuk mengatur posisi",
-            style = MaterialTheme.typography.bodySmall,
-            color = TextSecondary,
-          )
+          if (selectedPreviewVideo == null) {
+            Text(
+              text = "Tekan & tahan atau seret ikon pegangan untuk mengatur posisi",
+              style = MaterialTheme.typography.bodySmall,
+              color = TextSecondary,
+            )
+          }
         }
       }
 
@@ -229,7 +245,7 @@ fun ReorderScreen(
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(horizontal = 12.dp, vertical = 8.dp),
+              .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
           ) {
@@ -254,11 +270,76 @@ fun ReorderScreen(
         }
       }
 
-      // Two Numbering Modes Quick Switcher
-      NumberingModeCompactSelector(
-        numberingMode = uiState.numberingMode,
-        onSelectMode = onSelectNumberingMode,
-      )
+      // Quick Preview Player anchored at the top when folder & tags are active
+      if (uiState.folderInfo != null && uiState.allTags.isNotEmpty() && uiState.reorderVideos.isNotEmpty()) {
+        QuickReorderVideoPreviewCard(
+          selectedVideo = selectedPreviewVideo,
+          activeFolderTreeUriString = uiState.folderInfo.treeUriString,
+          onClearPreview = {
+            previewVideoKey = null
+            showOptionsWhilePreviewing = false
+          },
+          onOpenFullscreen = onPlayVideo,
+        )
+      }
+
+      if (compactPreviewScreen) {
+        Surface(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { showOptionsWhilePreviewing = !showOptionsWhilePreviewing }
+            .testTag("toggle_reorder_options_bar"),
+          shape = RoundedCornerShape(12.dp),
+          color = NavyCard,
+          border = BorderStroke(1.dp, NavyBorder),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            val modeText = if (uiState.numberingMode == NumberingMode.SEQUENTIAL_RENUMBER) {
+              "Nomor Berurutan"
+            } else {
+              "Nomor Tetap"
+            }
+            Text(
+              text = "Tag: ${currentSelectedTag?.name.orEmpty()} • $modeText",
+              style = MaterialTheme.typography.labelMedium,
+              color = GoldenAmber,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Icon(
+              imageVector = if (showOptionsWhilePreviewing) {
+                Icons.Filled.ExpandLess
+              } else {
+                Icons.Filled.ExpandMore
+              },
+              contentDescription = if (showOptionsWhilePreviewing) {
+                "Sembunyikan pengaturan urutan"
+              } else {
+                "Tampilkan pengaturan urutan"
+              },
+              tint = ElectricBlueBright,
+              modifier = Modifier.size(18.dp),
+            )
+          }
+        }
+      }
+
+      if (showExpandedReorderOptions) {
+        // Two Numbering Modes Quick Switcher
+        NumberingModeCompactSelector(
+          numberingMode = uiState.numberingMode,
+          onSelectMode = onSelectNumberingMode,
+        )
+      }
 
       when {
         uiState.folderInfo == null -> {
@@ -278,131 +359,133 @@ fun ReorderScreen(
           )
         }
         else -> {
-          // Tag Selector Chips
-          LazyRow(
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("reorder_tag_selector"),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            items(uiState.allTags, key = { it.id }) { tag ->
-              val isSelected = tag.id == uiState.reorderSelectedTagId
-              FilterChip(
-                selected = isSelected,
-                onClick = { onSelectTag(tag.id) },
-                modifier = Modifier.testTag("reorder_tag_chip_${tag.id}"),
-                label = {
-                  Text(
-                    text = "${tag.name} (${tag.assignedVideoCount})",
-                    style = MaterialTheme.typography.labelMedium,
-                  )
-                },
-                leadingIcon = {
-                  Icon(
-                    imageVector = Icons.Filled.Label,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                  )
-                },
-                colors = FilterChipDefaults.filterChipColors(
-                  containerColor = NavyCard,
-                  labelColor = TextSecondary,
-                  iconColor = ElectricBlueBright,
-                  selectedContainerColor = GoldenAmberContainer,
-                  selectedLabelColor = GoldenAmber,
-                  selectedLeadingIconColor = GoldenAmber,
-                ),
-                border = FilterChipDefaults.filterChipBorder(
-                  enabled = true,
-                  selected = isSelected,
-                  borderColor = NavyBorder,
-                  selectedBorderColor = GoldenAmber,
-                ),
-              )
-            }
-          }
-
-          // Sort Preset Row + Reset Initial Order
-          Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
+          if (showExpandedReorderOptions) {
+            // Tag Selector Chips
             LazyRow(
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("reorder_tag_selector"),
               horizontalArrangement = Arrangement.spacedBy(8.dp),
-              modifier = Modifier.fillMaxWidth(),
             ) {
-              items(ReorderSortOption.entries) { option ->
-                val isSelected = uiState.reorderSortOption == option
-                val tagName = when (option) {
-                  ReorderSortOption.MANUAL -> "sort_preset_manual"
-                  ReorderSortOption.NAME -> "sort_preset_name"
-                  ReorderSortOption.DATE -> "sort_preset_date"
-                  ReorderSortOption.DURATION -> "sort_preset_duration"
-                }
+              items(uiState.allTags, key = { it.id }) { tag ->
+                val isSelected = tag.id == uiState.reorderSelectedTagId
                 FilterChip(
                   selected = isSelected,
-                  onClick = { onSelectSortOption(option) },
-                  modifier = Modifier.testTag(tagName),
+                  onClick = { onSelectTag(tag.id) },
+                  modifier = Modifier.testTag("reorder_tag_chip_${tag.id}"),
                   label = {
                     Text(
-                      text = option.label,
-                      style = MaterialTheme.typography.labelSmall,
+                      text = "${tag.name} (${tag.assignedVideoCount})",
+                      style = MaterialTheme.typography.labelMedium,
+                    )
+                  },
+                  leadingIcon = {
+                    Icon(
+                      imageVector = Icons.Filled.Label,
+                      contentDescription = null,
+                      modifier = Modifier.size(16.dp),
                     )
                   },
                   colors = FilterChipDefaults.filterChipColors(
-                    containerColor = NavySurface,
+                    containerColor = NavyCard,
                     labelColor = TextSecondary,
-                    selectedContainerColor = ElectricBlueContainer,
-                    selectedLabelColor = ElectricBlueBright,
+                    iconColor = ElectricBlueBright,
+                    selectedContainerColor = GoldenAmberContainer,
+                    selectedLabelColor = GoldenAmber,
+                    selectedLeadingIconColor = GoldenAmber,
                   ),
                   border = FilterChipDefaults.filterChipBorder(
                     enabled = true,
                     selected = isSelected,
                     borderColor = NavyBorder,
-                    selectedBorderColor = ElectricBlueBright,
+                    selectedBorderColor = GoldenAmber,
                   ),
                 )
               }
             }
 
-            if (uiState.reorderVideos.isNotEmpty()) {
-              Row(
+            // Sort Preset Row + Reset Initial Order
+            Column(
+              modifier = Modifier.fillMaxWidth(),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
               ) {
-                Text(
-                  text = if (uiState.hasUnsavedReorderChanges) {
-                    "Urutan tampilan belum disimpan (${uiState.reorderVideos.size} video)"
-                  } else {
-                    "${uiState.reorderVideos.size} video pada tag \"${currentSelectedTag?.name.orEmpty()}\""
-                  },
-                  style = MaterialTheme.typography.labelMedium,
-                  color = if (uiState.hasUnsavedReorderChanges) GoldenAmber else TextSecondary,
-                  modifier = Modifier.weight(1f),
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
+                items(ReorderSortOption.entries) { option ->
+                  val isSelected = uiState.reorderSortOption == option
+                  val tagName = when (option) {
+                    ReorderSortOption.MANUAL -> "sort_preset_manual"
+                    ReorderSortOption.NAME -> "sort_preset_name"
+                    ReorderSortOption.DATE -> "sort_preset_date"
+                    ReorderSortOption.DURATION -> "sort_preset_duration"
+                  }
+                  FilterChip(
+                    selected = isSelected,
+                    onClick = { onSelectSortOption(option) },
+                    modifier = Modifier.testTag(tagName),
+                    label = {
+                      Text(
+                        text = option.label,
+                        style = MaterialTheme.typography.labelSmall,
+                      )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                      containerColor = NavySurface,
+                      labelColor = TextSecondary,
+                      selectedContainerColor = ElectricBlueContainer,
+                      selectedLabelColor = ElectricBlueBright,
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                      enabled = true,
+                      selected = isSelected,
+                      borderColor = NavyBorder,
+                      selectedBorderColor = ElectricBlueBright,
+                    ),
+                  )
+                }
+              }
 
-                TextButton(
-                  onClick = onResetToInitial,
-                  modifier = Modifier
-                    .height(36.dp)
-                    .testTag("reset_initial_order_button"),
-                  contentPadding = PaddingValues(horizontal = 8.dp),
+              if (uiState.reorderVideos.isNotEmpty()) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
                 ) {
-                  Icon(
-                    imageVector = Icons.Filled.Restore,
-                    contentDescription = null,
-                    tint = ElectricBlueBright,
-                    modifier = Modifier.size(16.dp),
-                  )
-                  Spacer(modifier = Modifier.width(4.dp))
                   Text(
-                    text = stringResource(R.string.action_reset_initial_order),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ElectricBlueBright,
+                    text = if (uiState.hasUnsavedReorderChanges) {
+                      "Urutan tampilan belum disimpan (${uiState.reorderVideos.size} video)"
+                    } else {
+                      "${uiState.reorderVideos.size} video pada tag \"${currentSelectedTag?.name.orEmpty()}\""
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (uiState.hasUnsavedReorderChanges) GoldenAmber else TextSecondary,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                   )
+
+                  TextButton(
+                    onClick = onResetToInitial,
+                    modifier = Modifier
+                      .height(34.dp)
+                      .testTag("reset_initial_order_button"),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Filled.Restore,
+                      contentDescription = null,
+                      tint = ElectricBlueBright,
+                      modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                      text = stringResource(R.string.action_reset_initial_order),
+                      style = MaterialTheme.typography.labelSmall,
+                      color = ElectricBlueBright,
+                    )
+                  }
                 }
               }
             }
@@ -490,14 +573,16 @@ fun ReorderScreen(
                   Modifier.animateItem()
                 }
 
+                val isPreviewing = previewVideoKey == itemKey
                 ReorderVideoRow(
                   video = video,
                   positionNumber = index + 1,
                   totalCount = uiState.reorderVideos.size,
                   isDragging = isDragging,
+                  isPreviewing = isPreviewing,
                   targetNamePreview = targetNamePreview,
                   thumbnailLoader = thumbnailLoader,
-                  onPlayClick = { onPlayVideo(video) },
+                  onPreviewClick = { previewVideoKey = itemKey },
                   onMoveUp = { onMoveItem(index, index - 1) },
                   onMoveDown = { onMoveItem(index, index + 1) },
                   onDragStart = {
@@ -746,9 +831,10 @@ private fun ReorderVideoRow(
   positionNumber: Int,
   totalCount: Int,
   isDragging: Boolean,
+  isPreviewing: Boolean,
   targetNamePreview: String?,
   thumbnailLoader: VideoThumbnailLoader,
-  onPlayClick: () -> Unit,
+  onPreviewClick: () -> Unit,
   onMoveUp: () -> Unit,
   onMoveDown: () -> Unit,
   onDragStart: () -> Unit,
@@ -776,110 +862,90 @@ private fun ReorderVideoRow(
       }
       .testTag("reorder_row_${video.documentId}"),
     shape = RoundedCornerShape(16.dp),
-    color = if (isDragging) NavyCardElevated else NavyCard,
+    color = when {
+      isDragging -> NavyCardElevated
+      isPreviewing -> ElectricBlueContainer.copy(alpha = 0.45f)
+      else -> NavyCard
+    },
     border = BorderStroke(
-      width = if (isDragging) 2.dp else 1.dp,
-      color = if (isDragging) GoldenAmber else NavyBorder,
+      width = if (isDragging || isPreviewing) 1.5.dp else 1.dp,
+      color = when {
+        isDragging -> GoldenAmber
+        isPreviewing -> ElectricBlueBright
+        else -> NavyBorder
+      },
     ),
   ) {
-    Row(
+    Column(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(10.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
+        .padding(horizontal = 10.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-      // Position sequence badge
-      Box(
-        modifier = Modifier
-          .clip(RoundedCornerShape(10.dp))
-          .background(if (isDragging) GoldenAmberContainer else EmeraldContainer)
-          .padding(horizontal = 8.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center,
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        Text(
-          text = positionBadge,
-          style = MaterialTheme.typography.labelLarge,
-          color = if (isDragging) GoldenAmber else EmeraldSuccess,
-          fontWeight = FontWeight.Bold,
-          modifier = Modifier.testTag("reorder_pos_${video.documentId}"),
-        )
-      }
-
-      // Thumbnail (tappable to play video cleanly)
-      VideoThumbnailBox(
-        video = video,
-        thumbnailLoader = thumbnailLoader,
-        onPlayClick = onPlayClick,
-        showPlayCenterBadge = false,
-        modifier = Modifier
-          .width(78.dp)
-          .height(54.dp),
-      )
-
-      // Video metadata & target preview
-      Column(
-        modifier = Modifier.weight(1f),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-      ) {
-        Text(
-          text = video.name,
-          style = MaterialTheme.typography.titleSmall,
-          color = TextWhite,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-          text = "${video.formatLabel} • ${VideoFormatValidator.formatDuration(video.durationMs)}",
-          style = MaterialTheme.typography.labelSmall,
-          color = TextSecondary,
-        )
-        if (showTargetDiff) {
+        // Position sequence badge
+        Box(
+          modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isDragging) GoldenAmberContainer else EmeraldContainer)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+          contentAlignment = Alignment.Center,
+        ) {
           Text(
-            text = "→ $targetNamePreview",
-            style = MaterialTheme.typography.labelSmall,
-            color = GoldenAmber,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
+            text = positionBadge,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (isDragging) GoldenAmber else EmeraldSuccess,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.testTag("reorder_pos_${video.documentId}"),
+          )
+        }
+
+        // Thumbnail (tappable to open inline quick preview at top)
+        VideoThumbnailBox(
+          video = video,
+          thumbnailLoader = thumbnailLoader,
+          onPlayClick = onPreviewClick,
+          showPlayCenterBadge = true,
+          modifier = Modifier
+            .width(78.dp)
+            .height(52.dp)
+            .testTag("reorder_thumb_${video.documentId}"),
+        )
+
+        // Video metadata & target preview
+        Column(
+          modifier = Modifier.weight(1f),
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          Text(
+            text = video.name,
+            style = MaterialTheme.typography.titleSmall,
+            color = TextWhite,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
           )
-        }
-      }
-
-      // Quick Up/Down accessibility buttons + immediate drag handle
-      Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-      ) {
-        IconButton(
-          onClick = onMoveUp,
-          enabled = positionNumber > 1,
-          modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .testTag("move_up_${video.documentId}"),
-        ) {
-          Icon(
-            imageVector = Icons.Filled.ArrowUpward,
-            contentDescription = "Naikkan posisi ${video.name}",
-            tint = if (positionNumber > 1) ElectricBlueBright else TextSecondary.copy(alpha = 0.35f),
-            modifier = Modifier.size(18.dp),
+          Text(
+            text = "${video.formatLabel} • ${VideoFormatValidator.formatDuration(video.durationMs)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary,
           )
-        }
-        IconButton(
-          onClick = onMoveDown,
-          enabled = positionNumber < totalCount,
-          modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .testTag("move_down_${video.documentId}"),
-        ) {
-          Icon(
-            imageVector = Icons.Filled.ArrowDownward,
-            contentDescription = "Turunkan posisi ${video.name}",
-            tint = if (positionNumber < totalCount) ElectricBlueBright else TextSecondary.copy(alpha = 0.35f),
-            modifier = Modifier.size(18.dp),
-          )
+          if (showTargetDiff) {
+            Text(
+              text = "→ $targetNamePreview",
+              style = MaterialTheme.typography.labelSmall,
+              color = GoldenAmber,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
         }
 
+        // Immediate drag handle on right edge
         Box(
           modifier = Modifier
             .minimumInteractiveComponentSize()
@@ -906,6 +972,82 @@ private fun ReorderVideoRow(
             tint = if (isDragging) GoldenAmber else TextSecondary,
             modifier = Modifier.size(22.dp),
           )
+        }
+      }
+
+      // Compact action strip: Pratinjau button + Naik/Turun position buttons
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Surface(
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onPreviewClick)
+            .testTag("preview_button_${video.documentId}"),
+          shape = RoundedCornerShape(10.dp),
+          color = if (isPreviewing) ElectricBlue else NavySurface,
+          border = BorderStroke(
+            1.dp,
+            if (isPreviewing) ElectricBlueBright else NavyBorder,
+          ),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            Icon(
+              imageVector = if (isPreviewing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+              contentDescription = "Pratinjau ${video.name}",
+              tint = if (isPreviewing) TextWhite else GoldenAmber,
+              modifier = Modifier.size(16.dp),
+            )
+            Text(
+              text = if (isPreviewing) "Sedang Pratinjau" else "Pratinjau",
+              style = MaterialTheme.typography.labelSmall,
+              color = TextWhite,
+              fontWeight = if (isPreviewing) FontWeight.Bold else FontWeight.Medium,
+            )
+          }
+        }
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          IconButton(
+            onClick = onMoveUp,
+            enabled = positionNumber > 1,
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .size(38.dp)
+              .testTag("move_up_${video.documentId}"),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.ArrowUpward,
+              contentDescription = "Naikkan posisi ${video.name}",
+              tint = if (positionNumber > 1) ElectricBlueBright else TextSecondary.copy(alpha = 0.35f),
+              modifier = Modifier.size(18.dp),
+            )
+          }
+          IconButton(
+            onClick = onMoveDown,
+            enabled = positionNumber < totalCount,
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .size(38.dp)
+              .testTag("move_down_${video.documentId}"),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.ArrowDownward,
+              contentDescription = "Turunkan posisi ${video.name}",
+              tint = if (positionNumber < totalCount) ElectricBlueBright else TextSecondary.copy(alpha = 0.35f),
+              modifier = Modifier.size(18.dp),
+            )
+          }
         }
       }
     }

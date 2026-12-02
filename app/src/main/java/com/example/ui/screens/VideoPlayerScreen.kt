@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
-import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
@@ -62,6 +61,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,6 +87,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -96,6 +98,11 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.compose.ContentFrame
 import com.example.R
 import com.example.data.VideoFormatValidator
+import com.example.ui.components.PLAYBACK_SPEED_OPTIONS
+import com.example.ui.components.SafPlaybackCheckResult
+import com.example.ui.components.buildFriendlyPlaybackError
+import com.example.ui.components.formatPlaybackSpeedLabel
+import com.example.ui.components.validateSafVideoUri
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.ErrorCoral
@@ -107,8 +114,6 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextWhite
 import kotlinx.coroutines.delay
 
-private val PLAYBACK_SPEEDS = listOf(1f, 1.5f, 2f, 3f, 4f)
-
 @OptIn(UnstableApi::class)
 @Composable
 fun VideoPlayerScreen(
@@ -116,6 +121,7 @@ fun VideoPlayerScreen(
   videoTitle: String,
   videoFormat: String,
   onBack: () -> Unit,
+  activeFolderTreeUriString: String? = null,
 ) {
   val context = LocalContext.current
   val view = LocalView.current
@@ -136,16 +142,21 @@ fun VideoPlayerScreen(
   var currentVolume by remember { mutableFloatStateOf(1f) }
   var lastNonZeroVolume by remember { mutableFloatStateOf(1f) }
   var playerErrorMessage by remember { mutableStateOf<String?>(null) }
+  var retryNonce by remember { mutableIntStateOf(0) }
 
-  val exoPlayer = remember(videoUriString) {
+  // Single managed ExoPlayer instance with proper audio focus
+  val exoPlayer = remember {
+    val audioAttributes = AudioAttributes.Builder()
+      .setUsage(C.USAGE_MEDIA)
+      .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+      .build()
     ExoPlayer.Builder(context).build().apply {
-      setMediaItem(MediaItem.fromUri(Uri.parse(videoUriString)))
-      prepare()
-      playWhenReady = true
+      setAudioAttributes(audioAttributes, true)
+      setHandleAudioBecomingNoisy(true)
     }
   }
 
-  // Listen to real ExoPlayer state, speed, volume, and format errors
+  // Attach listener BEFORE loading any media item, and release cleanly on exit
   DisposableEffect(exoPlayer) {
     val listener = object : Player.Listener {
       override fun onIsPlayingChanged(playing: Boolean) {
@@ -154,8 +165,13 @@ fun VideoPlayerScreen(
 
       override fun onPlaybackStateChanged(playbackState: Int) {
         isBuffering = playbackState == Player.STATE_BUFFERING
-        val dur = exoPlayer.duration
-        if (dur > 0L) durationMs = dur
+        if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
+          val dur = exoPlayer.duration
+          if (dur > 0L) durationMs = dur
+        }
+        if (playbackState == Player.STATE_ENDED) {
+          isPlaying = false
+        }
       }
 
       override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
@@ -168,14 +184,51 @@ fun VideoPlayerScreen(
       }
 
       override fun onPlayerError(error: PlaybackException) {
+        isPlaying = false
         isBuffering = false
+        exoPlayer.stop()
         playerErrorMessage = buildFriendlyPlaybackError(error)
       }
     }
     exoPlayer.addListener(listener)
     onDispose {
+      exoPlayer.stop()
       exoPlayer.removeListener(listener)
       exoPlayer.release()
+    }
+  }
+
+  // Validate SAF URI readability and persisted permission, then prepare playback
+  LaunchedEffect(videoUriString, activeFolderTreeUriString, retryNonce) {
+    exoPlayer.stop()
+    exoPlayer.clearMediaItems()
+    isPlaying = false
+    isBuffering = true
+    durationMs = 0L
+    positionMs = 0L
+    scrubPositionMs = 0L
+    isScrubbing = false
+    playerErrorMessage = null
+
+    when (
+      val check = validateSafVideoUri(
+        context = context,
+        rawUriString = videoUriString,
+        activeFolderTreeUriString = activeFolderTreeUriString,
+      )
+    ) {
+      is SafPlaybackCheckResult.Error -> {
+        isBuffering = false
+        isPlaying = false
+        playerErrorMessage = check.message
+      }
+      is SafPlaybackCheckResult.Ready -> {
+        exoPlayer.volume = currentVolume
+        exoPlayer.setMediaItem(MediaItem.fromUri(check.playableUri))
+        exoPlayer.setPlaybackSpeed(currentSpeed)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+      }
     }
   }
 
@@ -288,13 +341,7 @@ fun VideoPlayerScreen(
     if (playerErrorMessage != null) {
       PlayerErrorOverlay(
         message = playerErrorMessage.orEmpty(),
-        onRetry = {
-          playerErrorMessage = null
-          isBuffering = true
-          exoPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(videoUriString)))
-          exoPlayer.prepare()
-          exoPlayer.playWhenReady = true
-        },
+        onRetry = { retryNonce++ },
         onBack = handleBack,
         modifier = Modifier.align(Alignment.Center),
       )
@@ -358,7 +405,7 @@ fun VideoPlayerScreen(
                 overflow = TextOverflow.Ellipsis,
               )
               Text(
-                text = "$videoFormat • ${formatSpeedLabel(currentSpeed)}",
+                text = "$videoFormat • ${formatPlaybackSpeedLabel(currentSpeed)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = GoldenAmber,
               )
@@ -549,7 +596,7 @@ fun VideoPlayerScreen(
               horizontalArrangement = Arrangement.spacedBy(6.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
-              PLAYBACK_SPEEDS.forEach { speed ->
+              PLAYBACK_SPEED_OPTIONS.forEach { speed ->
                 val selected = kotlin.math.abs(currentSpeed - speed) < 0.05f
                 Surface(
                   modifier = Modifier
@@ -559,7 +606,7 @@ fun VideoPlayerScreen(
                       exoPlayer.setPlaybackSpeed(speed)
                       currentSpeed = exoPlayer.playbackParameters.speed
                     }
-                    .testTag("speed_chip_${formatSpeedLabel(speed)}"),
+                    .testTag("speed_chip_${formatPlaybackSpeedLabel(speed)}"),
                   shape = RoundedCornerShape(10.dp),
                   color = if (selected) GoldenAmber else NavyCard.copy(alpha = 0.85f),
                   border = BorderStroke(
@@ -572,7 +619,7 @@ fun VideoPlayerScreen(
                     contentAlignment = Alignment.Center,
                   ) {
                     Text(
-                      text = formatSpeedLabel(speed),
+                      text = formatPlaybackSpeedLabel(speed),
                       style = MaterialTheme.typography.labelSmall,
                       color = if (selected) NavyVoid else TextWhite,
                       fontWeight = FontWeight.Bold,
@@ -711,33 +758,6 @@ private fun PlayerErrorOverlay(
           Text(text = stringResource(R.string.action_retry))
         }
       }
-    }
-  }
-}
-
-private fun formatSpeedLabel(speed: Float): String {
-  return if (speed == speed.toInt().toFloat()) {
-    "${speed.toInt()}x"
-  } else {
-    "${speed}x"
-  }
-}
-
-private fun buildFriendlyPlaybackError(error: PlaybackException): String {
-  return when (error.errorCode) {
-    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-    PlaybackException.ERROR_CODE_DECODING_FAILED,
-    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> {
-      "Format atau codec video tidak didukung oleh decoder perangkat ini (${error.errorCodeName})."
-    }
-    PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
-    PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
-    PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> {
-      "File video tidak dapat diakses atau telah dipindahkan (${error.errorCodeName})."
-    }
-    else -> {
-      "Gagal memutar video (${error.errorCodeName}). Periksa file atau format video Anda."
     }
   }
 }
