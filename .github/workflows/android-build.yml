@@ -64,15 +64,21 @@ jobs:
         run: ./gradlew :app:compileReleaseKotlin :app:lintVitalAnalyzeRelease --stacktrace --no-daemon
 
       - name: Build Signed Release APK & AAB (when GitHub Secrets configured)
-        if: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+        id: release_build
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
         run: |
-          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-          ./gradlew :app:assembleRelease :app:bundleRelease --stacktrace --no-daemon
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            ./gradlew :app:assembleRelease :app:bundleRelease --stacktrace --no-daemon
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release signing secrets not configured; skipping signed release build."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
@@ -82,7 +88,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Release APK & AAB Artifacts (when built)
-        if: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+        if: steps.release_build.outputs.built == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: LishNameVidio-release-outputs
