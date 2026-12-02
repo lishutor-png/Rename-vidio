@@ -1,0 +1,6 @@
+{
+  "name": "Lish Name Vidio",
+  "description": "Smart Video Renamer - Kelola, pindai, dan putar koleksi video perangkat secara langsung.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
