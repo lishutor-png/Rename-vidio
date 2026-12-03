@@ -195,7 +195,11 @@ fun LishNameVidioApp(
                 onSearchQueryChanged = viewModel::onSearchQueryChanged,
                 onSortFieldSelected = viewModel::onSortFieldSelected,
                 onViewModeSelected = viewModel::onViewModeSelected,
-                onPlayVideo = navigateToPlayer,
+                onPlayVideo = { video ->
+                  viewModel.requestOpenPlayer(video) { validatedVideo ->
+                    navigateToPlayer(validatedVideo)
+                  }
+                },
                 onToggleLocalStatus = { video ->
                   viewModel.toggleLocalProcessedStatus(video.uriString)
                 },
@@ -257,7 +261,11 @@ fun LishNameVidioApp(
                 onConfirmSequentialRenumber = viewModel::confirmAndExecuteSequentialRenumber,
                 onDismissRenumberFlow = viewModel::dismissRenumberFlow,
                 onPickFolder = { folderPickerLauncher.launch(null) },
-                onPlayVideo = navigateToPlayer,
+                onPlayVideo = { video ->
+                  viewModel.requestOpenPlayer(video) { validatedVideo ->
+                    navigateToPlayer(validatedVideo)
+                  }
+                },
                 onGoToTagsTab = { navigateTopLevel(ROUTE_TAGS) },
                 onGoToVideosTab = { navigateTopLevel(ROUTE_HOME) },
                 onDismissBanner = viewModel::dismissBanner,

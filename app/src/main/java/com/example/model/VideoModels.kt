@@ -56,6 +56,7 @@ data class VideoItem(
   val supportsRename: Boolean = true,
   val internalVideoId: String? = null,
   val manualOrderIndex: Int? = null,
+  val loadErrorMessage: String? = null,
 )
 
 data class VideoSummary(

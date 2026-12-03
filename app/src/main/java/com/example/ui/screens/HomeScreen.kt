@@ -50,7 +50,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -118,6 +121,8 @@ import com.example.ui.theme.NavyVoid
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextWhite
 
+private const val HOME_VIDEO_PAGE_SIZE = 40
+
 private enum class TagPickerPurpose {
   TAG_ONLY,
   RENAME_PHYSICAL,
@@ -180,6 +185,27 @@ fun HomeScreen(
   var showCreateTagFromPicker by remember { mutableStateOf(false) }
   var showCreateGroupDialog by remember { mutableStateOf(false) }
   var isHomePreviewCollapsed by rememberSaveable { mutableStateOf(false) }
+
+  val paginationResetKey = remember(
+    uiState.folderInfo?.treeUriString,
+    uiState.selectedGroupFilter,
+    uiState.searchQuery,
+    uiState.sortConfig,
+  ) {
+    val filterKey = when (val f = uiState.selectedGroupFilter) {
+      GroupFilter.All -> "all"
+      GroupFilter.Ungrouped -> "ungrouped"
+      is GroupFilter.ByTag -> "tag:${f.tagId}"
+    }
+    "${uiState.folderInfo?.treeUriString.orEmpty()}|$filterKey|${uiState.searchQuery}|${uiState.sortConfig.field.name}|${uiState.sortConfig.direction.name}"
+  }
+  var visibleVideoLimit by rememberSaveable(paginationResetKey) {
+    mutableIntStateOf(HOME_VIDEO_PAGE_SIZE)
+  }
+  val pagedVideos = remember(uiState.displayedVideos, visibleVideoLimit) {
+    uiState.displayedVideos.take(visibleVideoLimit)
+  }
+  val hasMorePagedVideos = pagedVideos.size < uiState.displayedVideos.size
 
   BoxWithConstraints(
     modifier = modifier
@@ -454,6 +480,19 @@ fun HomeScreen(
           }
         }
         uiState.viewMode == ViewMode.GRID -> {
+          val shouldLoadMoreGrid by remember(pagedVideos.size, uiState.displayedVideos.size) {
+            derivedStateOf {
+              val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+              pagedVideos.size < uiState.displayedVideos.size && lastVisible >= (pagedVideos.size - 4).coerceAtLeast(0)
+            }
+          }
+          LaunchedEffect(shouldLoadMoreGrid, pagedVideos.size, uiState.displayedVideos.size) {
+            if (shouldLoadMoreGrid) {
+              visibleVideoLimit = (visibleVideoLimit + HOME_VIDEO_PAGE_SIZE)
+                .coerceAtMost(uiState.displayedVideos.size)
+            }
+          }
+
           LazyVerticalGrid(
             columns = GridCells.Fixed(gridColumns),
             state = gridState,
@@ -504,7 +543,7 @@ fun HomeScreen(
               }
             } else {
               items(
-                items = uiState.displayedVideos,
+                items = pagedVideos,
                 key = { it.uriString },
               ) { video ->
                 val isPreviewing = uiState.homePreviewVideo?.uriString == video.uriString
@@ -527,10 +566,39 @@ fun HomeScreen(
                   onDeleteClick = { onRequestDeleteVideos(listOf(video)) },
                 )
               }
+
+              if (hasMorePagedVideos) {
+                item(
+                  span = { GridItemSpan(maxLineSpan) },
+                  key = "load_more_grid_footer",
+                ) {
+                  LoadMoreVideosFooter(
+                    loadedCount = pagedVideos.size,
+                    totalCount = uiState.displayedVideos.size,
+                    onLoadMore = {
+                      visibleVideoLimit = (visibleVideoLimit + HOME_VIDEO_PAGE_SIZE)
+                        .coerceAtMost(uiState.displayedVideos.size)
+                    },
+                  )
+                }
+              }
             }
           }
         }
         else -> {
+          val shouldLoadMoreList by remember(pagedVideos.size, uiState.displayedVideos.size) {
+            derivedStateOf {
+              val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+              pagedVideos.size < uiState.displayedVideos.size && lastVisible >= (pagedVideos.size - 4).coerceAtLeast(0)
+            }
+          }
+          LaunchedEffect(shouldLoadMoreList, pagedVideos.size, uiState.displayedVideos.size) {
+            if (shouldLoadMoreList) {
+              visibleVideoLimit = (visibleVideoLimit + HOME_VIDEO_PAGE_SIZE)
+                .coerceAtMost(uiState.displayedVideos.size)
+            }
+          }
+
           LazyColumn(
             state = listState,
             modifier = Modifier
@@ -573,7 +641,7 @@ fun HomeScreen(
               }
             } else {
               items(
-                items = uiState.displayedVideos,
+                items = pagedVideos,
                 key = { it.uriString },
               ) { video ->
                 val isPreviewing = uiState.homePreviewVideo?.uriString == video.uriString
@@ -595,6 +663,19 @@ fun HomeScreen(
                   onRenameClick = { onOpenIndividualRename(video) },
                   onDeleteClick = { onRequestDeleteVideos(listOf(video)) },
                 )
+              }
+
+              if (hasMorePagedVideos) {
+                item(key = "load_more_list_footer") {
+                  LoadMoreVideosFooter(
+                    loadedCount = pagedVideos.size,
+                    totalCount = uiState.displayedVideos.size,
+                    onLoadMore = {
+                      visibleVideoLimit = (visibleVideoLimit + HOME_VIDEO_PAGE_SIZE)
+                        .coerceAtMost(uiState.displayedVideos.size)
+                    },
+                  )
+                }
               }
             }
           }
@@ -1373,6 +1454,48 @@ private fun EmptyGroupFilterCard(
         border = BorderStroke(1.dp, ElectricBlueBright.copy(alpha = 0.6f)),
       ) {
         Text("Tampilkan Semua Video", color = ElectricBlueBright)
+      }
+    }
+  }
+}
+
+@Composable
+private fun LoadMoreVideosFooter(
+  loadedCount: Int,
+  totalCount: Int,
+  onLoadMore: () -> Unit,
+) {
+  Surface(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(vertical = 4.dp)
+      .testTag("load_more_videos_footer"),
+    shape = RoundedCornerShape(14.dp),
+    color = NavyCard,
+    border = BorderStroke(1.dp, NavyBorder),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Text(
+        text = "Menampilkan $loadedCount dari $totalCount video",
+        style = MaterialTheme.typography.labelSmall,
+        color = TextSecondary,
+      )
+      TextButton(
+        onClick = onLoadMore,
+        modifier = Modifier.height(36.dp),
+      ) {
+        Text(
+          text = "Muat lebih banyak",
+          style = MaterialTheme.typography.labelMedium,
+          color = GoldenAmber,
+          fontWeight = FontWeight.Bold,
+        )
       }
     }
   }

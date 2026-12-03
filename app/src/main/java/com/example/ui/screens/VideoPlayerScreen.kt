@@ -144,64 +144,62 @@ fun VideoPlayerScreen(
   var playerErrorMessage by remember { mutableStateOf<String?>(null) }
   var retryNonce by remember { mutableIntStateOf(0) }
 
-  // Single managed ExoPlayer instance with proper audio focus
-  val exoPlayer = remember {
-    val audioAttributes = AudioAttributes.Builder()
-      .setUsage(C.USAGE_MEDIA)
-      .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-      .build()
-    ExoPlayer.Builder(context).build().apply {
-      setAudioAttributes(audioAttributes, true)
-      setHandleAudioBecomingNoisy(true)
-    }
-  }
+  // Single managed ExoPlayer instance, created lazily ONLY after SAF URI validation succeeds
+  var exoPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
 
   // Attach listener BEFORE loading any media item, and release cleanly on exit
   DisposableEffect(exoPlayer) {
-    val listener = object : Player.Listener {
-      override fun onIsPlayingChanged(playing: Boolean) {
-        isPlaying = playing
-      }
-
-      override fun onPlaybackStateChanged(playbackState: Int) {
-        isBuffering = playbackState == Player.STATE_BUFFERING
-        if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
-          val dur = exoPlayer.duration
-          if (dur > 0L) durationMs = dur
+    val activePlayer = exoPlayer
+    if (activePlayer == null) {
+      onDispose { }
+    } else {
+      val listener = object : Player.Listener {
+        override fun onIsPlayingChanged(playing: Boolean) {
+          isPlaying = playing
         }
-        if (playbackState == Player.STATE_ENDED) {
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+          isBuffering = playbackState == Player.STATE_BUFFERING
+          if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
+            val dur = activePlayer.duration
+            if (dur > 0L) durationMs = dur
+          }
+          if (playbackState == Player.STATE_ENDED) {
+            isPlaying = false
+          }
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+          currentSpeed = playbackParameters.speed
+        }
+
+        override fun onVolumeChanged(volume: Float) {
+          currentVolume = volume
+          if (volume > 0f) lastNonZeroVolume = volume
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
           isPlaying = false
+          isBuffering = false
+          runCatching { activePlayer.stop() }
+          playerErrorMessage = buildFriendlyPlaybackError(error)
         }
       }
-
-      override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
-        currentSpeed = playbackParameters.speed
+      activePlayer.addListener(listener)
+      onDispose {
+        runCatching { activePlayer.stop() }
+        runCatching { activePlayer.removeListener(listener) }
+        runCatching { activePlayer.release() }
       }
-
-      override fun onVolumeChanged(volume: Float) {
-        currentVolume = volume
-        if (volume > 0f) lastNonZeroVolume = volume
-      }
-
-      override fun onPlayerError(error: PlaybackException) {
-        isPlaying = false
-        isBuffering = false
-        exoPlayer.stop()
-        playerErrorMessage = buildFriendlyPlaybackError(error)
-      }
-    }
-    exoPlayer.addListener(listener)
-    onDispose {
-      exoPlayer.stop()
-      exoPlayer.removeListener(listener)
-      exoPlayer.release()
     }
   }
 
-  // Validate SAF URI readability and persisted permission, then prepare playback
+  // Validate SAF URI readability and persisted permission BEFORE creating/preparing ExoPlayer
   LaunchedEffect(videoUriString, activeFolderTreeUriString, retryNonce) {
-    exoPlayer.stop()
-    exoPlayer.clearMediaItems()
+    runCatching {
+      exoPlayer?.stop()
+      exoPlayer?.clearMediaItems()
+    }
     isPlaying = false
     isBuffering = true
     durationMs = 0L
@@ -223,11 +221,37 @@ fun VideoPlayerScreen(
         playerErrorMessage = check.message
       }
       is SafPlaybackCheckResult.Ready -> {
-        exoPlayer.volume = currentVolume
-        exoPlayer.setMediaItem(MediaItem.fromUri(check.playableUri))
-        exoPlayer.setPlaybackSpeed(currentSpeed)
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+        val activePlayer = exoPlayer ?: runCatching {
+          val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+          ExoPlayer.Builder(context).build().apply {
+            setAudioAttributes(audioAttributes, true)
+            setHandleAudioBecomingNoisy(true)
+          }
+        }.getOrElse { err ->
+          isBuffering = false
+          isPlaying = false
+          playerErrorMessage =
+            "Pemutar gagal diinisialisasi (${err.localizedMessage ?: err.javaClass.simpleName})."
+          return@LaunchedEffect
+        }.also { created ->
+          exoPlayer = created
+        }
+
+        runCatching {
+          activePlayer.volume = currentVolume
+          activePlayer.setMediaItem(MediaItem.fromUri(check.playableUri))
+          activePlayer.setPlaybackSpeed(currentSpeed)
+          activePlayer.prepare()
+          activePlayer.playWhenReady = true
+        }.onFailure { err ->
+          isBuffering = false
+          isPlaying = false
+          playerErrorMessage =
+            "Gagal memuat video (${err.localizedMessage ?: err.javaClass.simpleName})."
+        }
       }
     }
   }
@@ -236,7 +260,7 @@ fun VideoPlayerScreen(
   DisposableEffect(lifecycleOwner, exoPlayer) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-        exoPlayer.pause()
+        runCatching { exoPlayer?.pause() }
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -283,10 +307,11 @@ fun VideoPlayerScreen(
 
   // Poll timeline position smoothly while playing
   LaunchedEffect(exoPlayer, isPlaying, isScrubbing) {
+    val activePlayer = exoPlayer ?: return@LaunchedEffect
     while (true) {
       if (!isScrubbing) {
-        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-        val dur = exoPlayer.duration
+        positionMs = activePlayer.currentPosition.coerceAtLeast(0L)
+        val dur = activePlayer.duration
         if (dur > 0L) durationMs = dur
       }
       delay(if (isPlaying) 200L else 500L)
@@ -320,12 +345,14 @@ fun VideoPlayerScreen(
       }
       .testTag("video_player_root"),
   ) {
-    // Video render surface (always present in tree per Media3 ContentFrame docs)
-    ContentFrame(
-      player = exoPlayer,
-      modifier = Modifier.fillMaxSize(),
-      contentScale = ContentScale.Fit,
-    )
+    // Video render surface (initialized only after URI validation passes)
+    exoPlayer?.let { activePlayer ->
+      ContentFrame(
+        player = activePlayer,
+        modifier = Modifier.fillMaxSize(),
+        contentScale = ContentScale.Fit,
+      )
+    }
 
     if (isBuffering && playerErrorMessage == null) {
       CircularProgressIndicator(
@@ -464,8 +491,9 @@ fun VideoPlayerScreen(
         ) {
           IconButton(
             onClick = {
-              val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-              exoPlayer.seekTo(target)
+              val activePlayer = exoPlayer ?: return@IconButton
+              val target = (activePlayer.currentPosition - 10_000L).coerceAtLeast(0L)
+              activePlayer.seekTo(target)
               positionMs = target
             },
             modifier = Modifier
@@ -484,13 +512,14 @@ fun VideoPlayerScreen(
 
           IconButton(
             onClick = {
-              if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                exoPlayer.seekTo(0L)
-                exoPlayer.play()
-              } else if (exoPlayer.isPlaying) {
-                exoPlayer.pause()
+              val activePlayer = exoPlayer ?: return@IconButton
+              if (activePlayer.playbackState == Player.STATE_ENDED) {
+                activePlayer.seekTo(0L)
+                activePlayer.play()
+              } else if (activePlayer.isPlaying) {
+                activePlayer.pause()
               } else {
-                exoPlayer.play()
+                activePlayer.play()
               }
             },
             modifier = Modifier
@@ -509,9 +538,10 @@ fun VideoPlayerScreen(
 
           IconButton(
             onClick = {
-              val maxDur = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-              val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-              exoPlayer.seekTo(target)
+              val activePlayer = exoPlayer ?: return@IconButton
+              val maxDur = activePlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+              val target = (activePlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
+              activePlayer.seekTo(target)
               positionMs = target
             },
             modifier = Modifier
@@ -567,12 +597,12 @@ fun VideoPlayerScreen(
               scrubPositionMs = newVal.toLong()
             },
             onValueChangeFinished = {
-              exoPlayer.seekTo(scrubPositionMs)
+              exoPlayer?.seekTo(scrubPositionMs)
               positionMs = scrubPositionMs
               isScrubbing = false
             },
             valueRange = 0f..sliderMax,
-            enabled = durationMs > 0L,
+            enabled = durationMs > 0L && exoPlayer != null,
             modifier = Modifier
               .fillMaxWidth()
               .testTag("player_seek_slider"),
@@ -603,8 +633,11 @@ fun VideoPlayerScreen(
                     .height(40.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .clickable {
-                      exoPlayer.setPlaybackSpeed(speed)
-                      currentSpeed = exoPlayer.playbackParameters.speed
+                      currentSpeed = speed
+                      exoPlayer?.let { player ->
+                        player.setPlaybackSpeed(speed)
+                        currentSpeed = player.playbackParameters.speed
+                      }
                     }
                     .testTag("speed_chip_${formatPlaybackSpeedLabel(speed)}"),
                   shape = RoundedCornerShape(10.dp),
@@ -639,7 +672,7 @@ fun VideoPlayerScreen(
               IconButton(
                 onClick = {
                   val targetVol = if (currentVolume > 0f) 0f else lastNonZeroVolume.coerceAtLeast(0.5f)
-                  exoPlayer.volume = targetVol
+                  exoPlayer?.volume = targetVol
                   currentVolume = targetVol
                 },
                 modifier = Modifier
@@ -662,7 +695,7 @@ fun VideoPlayerScreen(
                 value = currentVolume,
                 onValueChange = { vol ->
                   val clamped = vol.coerceIn(0f, 1f)
-                  exoPlayer.volume = clamped
+                  exoPlayer?.volume = clamped
                   currentVolume = clamped
                   if (clamped > 0f) lastNonZeroVolume = clamped
                 },

@@ -102,15 +102,19 @@ class SafVideoScannerRepository(
   }
 
   override fun hasPersistedReadPermission(treeUri: Uri): Boolean {
-    return context.contentResolver.persistedUriPermissions.any { permission ->
-      permission.uri == treeUri && permission.isReadPermission
-    }
+    return runCatching {
+      context.contentResolver.persistedUriPermissions.any { permission ->
+        permission.uri == treeUri && permission.isReadPermission
+      }
+    }.getOrDefault(false)
   }
 
   override fun hasPersistedWritePermission(treeUri: Uri): Boolean {
-    return context.contentResolver.persistedUriPermissions.any { permission ->
-      permission.uri == treeUri && permission.isReadPermission && permission.isWritePermission
-    }
+    return runCatching {
+      context.contentResolver.persistedUriPermissions.any { permission ->
+        permission.uri == treeUri && permission.isReadPermission && permission.isWritePermission
+      }
+    }.getOrDefault(false)
   }
 
   override fun takePersistableReadPermission(treeUri: Uri): Boolean {
@@ -120,7 +124,7 @@ class SafVideoScannerRepository(
         Intent.FLAG_GRANT_READ_URI_PERMISSION,
       )
       true
-    } catch (_: SecurityException) {
+    } catch (_: Throwable) {
       false
     }
   }
@@ -132,7 +136,7 @@ class SafVideoScannerRepository(
         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
       )
       true
-    } catch (_: SecurityException) {
+    } catch (_: Throwable) {
       // Fallback to read-only if the storage provider does not grant persistable write access
       takePersistableReadPermission(treeUri)
       false
@@ -140,8 +144,9 @@ class SafVideoScannerRepository(
   }
 
   override fun resolveFolderName(treeUri: Uri): String {
-    val docFile = DocumentFile.fromTreeUri(context, treeUri)
-    val docName = docFile?.name
+    val docName = runCatching {
+      DocumentFile.fromTreeUri(context, treeUri)?.name
+    }.getOrNull()
     if (!docName.isNullOrBlank()) return docName
 
     val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
@@ -153,141 +158,212 @@ class SafVideoScannerRepository(
   }
 
   override fun scanFolder(treeUri: Uri): Flow<ScanEvent> = flow {
-    val resolver = context.contentResolver
-    val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
-    if (rootDocId.isNullOrBlank()) {
-      emit(ScanEvent.Failed("Folder yang dipilih tidak valid atau akses ditolak."))
-      return@flow
-    }
+    try {
+      val resolver = context.contentResolver
+      val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+      if (rootDocId.isNullOrBlank()) {
+        emit(ScanEvent.Failed("Akses folder perlu diperiksa: URI folder tidak valid atau izin belum diberikan."))
+        return@flow
+      }
 
-    val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
-    if (rootDoc == null || !rootDoc.exists() || !rootDoc.canRead()) {
-      emit(ScanEvent.Failed("Izin baca untuk folder ini sudah tidak tersedia. Silakan pilih folder kembali."))
-      return@flow
-    }
+      val rootReadable = runCatching {
+        val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
+        rootDoc != null && rootDoc.exists() && rootDoc.canRead()
+      }.getOrElse { error ->
+        val msg = when (error) {
+          is SecurityException -> "Akses folder ditolak atau kedaluwarsa. Periksa izin folder SAF Anda."
+          else -> "Akses folder perlu diperiksa (${error.localizedMessage ?: "folder tidak dapat dibuka"})."
+        }
+        emit(ScanEvent.Failed(msg))
+        return@flow
+      }
 
-    val projection = arrayOf(
-      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-      DocumentsContract.Document.COLUMN_MIME_TYPE,
-      DocumentsContract.Document.COLUMN_SIZE,
-      DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-      DocumentsContract.Document.COLUMN_FLAGS,
-    )
+      if (!rootReadable) {
+        emit(ScanEvent.Failed("Akses folder perlu diperiksa: izin baca sudah tidak tersedia atau folder dipindahkan."))
+        return@flow
+      }
 
-    val discoveredVideos = ArrayList<VideoItem>(128)
-    val folderQueue = ArrayDeque<Pair<String, String>>() // docId to relativePath
-    folderQueue.add(rootDocId to "")
+      val projection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+        DocumentsContract.Document.COLUMN_SIZE,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        DocumentsContract.Document.COLUMN_FLAGS,
+      )
 
-    var lastProgressEmit = 0
+      val discoveredVideos = ArrayList<VideoItem>(128)
+      val seenVideoUris = HashSet<String>(128)
+      val visitedDirIds = HashSet<String>()
+      val folderQueue = ArrayDeque<Pair<String, String>>() // docId to relativePath
+      folderQueue.add(rootDocId to "")
 
-    while (folderQueue.isNotEmpty()) {
-      val (currentDirId, currentRelPath) = folderQueue.removeFirst()
-      val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, currentDirId)
+      var lastProgressEmit = 0
+      var lastPartialEmit = 0
 
-      runCatching {
-        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-          val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-          val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-          val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-          val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-          val modCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
-          val flagsCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
+      while (folderQueue.isNotEmpty()) {
+        val (currentDirId, currentRelPath) = folderQueue.removeFirst()
+        if (!visitedDirIds.add(currentDirId)) continue
 
-          while (cursor.moveToNext()) {
-            val docId = if (idCol >= 0) cursor.getString(idCol) else null
-            val displayName = if (nameCol >= 0) cursor.getString(nameCol) else null
-            val mimeType = if (mimeCol >= 0) cursor.getString(mimeCol) else null
-            val sizeBytes = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
-            val lastModified = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol) else 0L
-            val docFlags = if (flagsCol >= 0 && !cursor.isNull(flagsCol)) cursor.getInt(flagsCol) else null
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, currentDirId)
 
-            if (docId.isNullOrBlank() || displayName.isNullOrBlank()) continue
-            if (VideoFormatValidator.isHiddenName(displayName)) continue
+        try {
+          resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val modCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+            val flagsCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
 
-            if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
-              val nextRel = if (currentRelPath.isEmpty()) displayName else "$currentRelPath/$displayName"
-              folderQueue.add(docId to nextRel)
-            } else if (VideoFormatValidator.isSupportedVideoFile(displayName, mimeType)) {
-              val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-              val cacheKey = buildDurationCacheKey(docUri.toString(), sizeBytes, lastModified)
-              val cachedDuration = if (durationPrefs.contains(cacheKey)) {
-                durationPrefs.getLong(cacheKey, -1L).takeIf { it >= 0L }
-              } else {
-                null
-              }
-              val supportsRename = docFlags?.let {
-                (it and DocumentsContract.Document.FLAG_SUPPORTS_RENAME) != 0
-              } ?: true
+            while (cursor.moveToNext()) {
+              val docId = if (idCol >= 0) runCatching { cursor.getString(idCol) }.getOrNull() else null
+              val displayName = if (nameCol >= 0) runCatching { cursor.getString(nameCol) }.getOrNull() else null
+              val mimeType = if (mimeCol >= 0) runCatching { cursor.getString(mimeCol) }.getOrNull() else null
+              val sizeBytes = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
+                runCatching { cursor.getLong(sizeCol) }.getOrDefault(0L)
+              } else 0L
+              val lastModified = if (modCol >= 0 && !cursor.isNull(modCol)) {
+                runCatching { cursor.getLong(modCol) }.getOrDefault(0L)
+              } else 0L
+              val docFlags = if (flagsCol >= 0 && !cursor.isNull(flagsCol)) {
+                runCatching { cursor.getInt(flagsCol) }.getOrNull()
+              } else null
 
-              discoveredVideos.add(
-                VideoItem(
-                  uriString = docUri.toString(),
-                  documentId = docId,
-                  name = displayName,
-                  relativeFolder = currentRelPath,
-                  mimeType = mimeType ?: "video/*",
-                  formatLabel = VideoFormatValidator.extractFormatLabel(displayName, mimeType),
-                  sizeBytes = sizeBytes,
-                  durationMs = cachedDuration,
-                  lastModifiedMs = lastModified,
-                  parentDocumentId = currentDirId,
-                  supportsRename = supportsRename,
+              if (docId.isNullOrBlank() || displayName.isNullOrBlank()) continue
+              if (VideoFormatValidator.isHiddenName(displayName)) continue
+
+              if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                if (docId !in visitedDirIds) {
+                  val nextRel = if (currentRelPath.isEmpty()) displayName else "$currentRelPath/$displayName"
+                  folderQueue.add(docId to nextRel)
+                }
+              } else if (VideoFormatValidator.isSupportedVideoFile(displayName, mimeType)) {
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                val uriStr = docUri.toString()
+                if (!seenVideoUris.add(uriStr)) continue
+
+                val cacheKey = buildDurationCacheKey(uriStr, sizeBytes, lastModified)
+                val cachedDuration = if (durationPrefs.contains(cacheKey)) {
+                  durationPrefs.getLong(cacheKey, -1L).takeIf { it >= 0L }
+                } else {
+                  null
+                }
+                val supportsRename = docFlags?.let {
+                  (it and DocumentsContract.Document.FLAG_SUPPORTS_RENAME) != 0
+                } ?: true
+                val initialError = if (sizeBytes <= 0L) {
+                  "File video kosong (0 B) atau belum lengkap"
+                } else {
+                  null
+                }
+
+                discoveredVideos.add(
+                  VideoItem(
+                    uriString = uriStr,
+                    documentId = docId,
+                    name = displayName,
+                    relativeFolder = currentRelPath,
+                    mimeType = mimeType ?: "video/*",
+                    formatLabel = VideoFormatValidator.extractFormatLabel(displayName, mimeType),
+                    sizeBytes = sizeBytes,
+                    durationMs = cachedDuration,
+                    lastModifiedMs = lastModified,
+                    parentDocumentId = currentDirId,
+                    supportsRename = supportsRename,
+                    loadErrorMessage = initialError,
+                  )
                 )
-              )
 
-              if (discoveredVideos.size - lastProgressEmit >= 25) {
-                lastProgressEmit = discoveredVideos.size
-                emit(ScanEvent.Progress(discoveredVideos.size))
+                if (discoveredVideos.size - lastProgressEmit >= 20) {
+                  lastProgressEmit = discoveredVideos.size
+                  emit(ScanEvent.Progress(discoveredVideos.size))
+                }
+                if (discoveredVideos.size - lastPartialEmit >= 30) {
+                  lastPartialEmit = discoveredVideos.size
+                  emit(ScanEvent.PartialBatch(discoveredVideos.toList()))
+                }
               }
             }
           }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+          throw ce
+        } catch (dirError: Throwable) {
+          // If the root directory itself cannot be queried, fail cleanly; otherwise skip unreadable subfolder
+          if (currentDirId == rootDocId && discoveredVideos.isEmpty()) {
+            val msg = when (dirError) {
+              is SecurityException -> "Akses folder perlu diperiksa: izin baca SAF ditolak."
+              else -> "Akses folder bermasalah: ${dirError.localizedMessage ?: "gagal membaca daftar file"}."
+            }
+            emit(ScanEvent.Failed(msg))
+            return@flow
+          }
         }
       }
-    }
 
-    // Emit initial fast discovery immediately so large folders feel instant
-    emit(ScanEvent.PartialBatch(discoveredVideos.toList()))
+      // Emit full discovered batch immediately before slower background duration inspection
+      emit(ScanEvent.PartialBatch(discoveredVideos.toList()))
 
-    // Resolve missing durations concurrently in bounded chunks
-    val missingIndices = discoveredVideos.indices.filter { discoveredVideos[it].durationMs == null }
-    if (missingIndices.isNotEmpty()) {
-      val semaphore = Semaphore(4)
-      val prefsEditor = durationPrefs.edit()
-      val batchSize = 24
-      val mutableList = discoveredVideos.toMutableList()
+      // Resolve missing durations in bounded low-concurrency batches so large folders stay light on memory
+      val missingIndices = discoveredVideos.indices.filter { idx ->
+        val item = discoveredVideos[idx]
+        item.durationMs == null && item.loadErrorMessage == null && item.sizeBytes > 0L
+      }
+      if (missingIndices.isNotEmpty()) {
+        val semaphore = Semaphore(2)
+        val prefsEditor = durationPrefs.edit()
+        val batchSize = 16
+        val mutableList = discoveredVideos.toMutableList()
 
-      for (chunk in missingIndices.chunked(batchSize)) {
-        val resolvedPairs = coroutineScope {
-          chunk.map { index ->
-            async(Dispatchers.IO) {
-              semaphore.withPermit {
-                val item = mutableList[index]
-                val duration = extractVideoDurationMs(Uri.parse(item.uriString))
-                index to duration
+        for (chunk in missingIndices.chunked(batchSize)) {
+          val resolvedChunk = coroutineScope {
+            chunk.map { index ->
+              async(Dispatchers.IO) {
+                semaphore.withPermit {
+                  val item = mutableList[index]
+                  val outcome = extractVideoDurationSafe(Uri.parse(item.uriString))
+                  index to outcome
+                }
               }
-            }
-          }.awaitAll()
-        }
+            }.awaitAll()
+          }
 
-        var changed = false
-        for ((idx, duration) in resolvedPairs) {
-          if (duration != null && duration >= 0L) {
+          var changed = false
+          for ((idx, outcome) in resolvedChunk) {
             val item = mutableList[idx]
-            mutableList[idx] = item.copy(durationMs = duration)
-            val cacheKey = buildDurationCacheKey(item.uriString, item.sizeBytes, item.lastModifiedMs)
-            prefsEditor.putLong(cacheKey, duration)
-            changed = true
+            when (outcome) {
+              is DurationExtractOutcome.Found -> {
+                mutableList[idx] = item.copy(durationMs = outcome.durationMs, loadErrorMessage = null)
+                val cacheKey = buildDurationCacheKey(item.uriString, item.sizeBytes, item.lastModifiedMs)
+                prefsEditor.putLong(cacheKey, outcome.durationMs)
+                changed = true
+              }
+              is DurationExtractOutcome.Failed -> {
+                if (outcome.shortError != null) {
+                  mutableList[idx] = item.copy(loadErrorMessage = outcome.shortError)
+                  changed = true
+                }
+              }
+              DurationExtractOutcome.EmptyOrUnknown -> Unit
+            }
+          }
+          if (changed) {
+            emit(ScanEvent.PartialBatch(mutableList.toList()))
           }
         }
-        if (changed) {
-          emit(ScanEvent.PartialBatch(mutableList.toList()))
-        }
+        prefsEditor.apply()
+        emit(ScanEvent.Completed(mutableList.toList()))
+      } else {
+        emit(ScanEvent.Completed(discoveredVideos.toList()))
       }
-      prefsEditor.apply()
-      emit(ScanEvent.Completed(mutableList.toList()))
-    } else {
-      emit(ScanEvent.Completed(discoveredVideos.toList()))
+    } catch (ce: kotlinx.coroutines.CancellationException) {
+      throw ce
+    } catch (unexpected: Throwable) {
+      emit(
+        ScanEvent.Failed(
+          "Akses folder perlu diperiksa: ${unexpected.localizedMessage ?: "terjadi kesalahan saat memuat folder"}"
+        )
+      )
     }
   }.flowOn(Dispatchers.IO)
 
@@ -720,14 +796,54 @@ class SafVideoScannerRepository(
     durationPrefs.edit().clear().apply()
   }
 
-  private suspend fun extractVideoDurationMs(uri: Uri): Long? = withContext(Dispatchers.IO) {
+  private sealed interface DurationExtractOutcome {
+    data class Found(val durationMs: Long) : DurationExtractOutcome
+    data class Failed(val shortError: String?) : DurationExtractOutcome
+    data object EmptyOrUnknown : DurationExtractOutcome
+  }
+
+  private suspend fun extractVideoDurationSafe(uri: Uri): DurationExtractOutcome = withContext(Dispatchers.IO) {
+    // Quickly verify descriptor readability before invoking native MediaMetadataRetriever
+    val afdCheckError = try {
+      val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
+      if (afd == null) {
+        "File video tidak dapat diakses"
+      } else {
+        val len = afd.length
+        afd.close()
+        if (len == 0L) "File video kosong (0 B)" else null
+      }
+    } catch (_: SecurityException) {
+      "Izin baca SAF video ditolak"
+    } catch (_: FileNotFoundException) {
+      "File video tidak ditemukan"
+    } catch (_: java.io.IOException) {
+      "Gagal membuka file video"
+    } catch (t: Throwable) {
+      "Video tidak dapat dibaca (${t.javaClass.simpleName})"
+    }
+
+    if (afdCheckError != null) {
+      return@withContext DurationExtractOutcome.Failed(afdCheckError)
+    }
+
     val retriever = MediaMetadataRetriever()
     try {
       retriever.setDataSource(context, uri)
       val raw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-      raw?.toLongOrNull()?.takeIf { it >= 0L }
-    } catch (_: Exception) {
-      null
+      val parsed = raw?.toLongOrNull()?.takeIf { it >= 0L }
+      if (parsed != null) {
+        DurationExtractOutcome.Found(parsed)
+      } else {
+        DurationExtractOutcome.EmptyOrUnknown
+      }
+    } catch (_: SecurityException) {
+      DurationExtractOutcome.Failed("Izin baca video ditolak")
+    } catch (_: OutOfMemoryError) {
+      // Do not crash on large/4K headers; still allow item in list
+      DurationExtractOutcome.EmptyOrUnknown
+    } catch (_: Throwable) {
+      DurationExtractOutcome.EmptyOrUnknown
     } finally {
       runCatching { retriever.release() }
     }

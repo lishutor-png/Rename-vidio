@@ -51,6 +51,9 @@ import com.example.model.VideoItem
 import com.example.model.VideoSummary
 import com.example.model.VideoTagAssignment
 import com.example.model.ViewMode
+import com.example.ui.components.SafPlaybackCheckResult
+import com.example.ui.components.validateSafVideoUri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,6 +61,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
@@ -510,11 +514,30 @@ class MainViewModel(
 
   private fun restoreLastFolderIfAvailable() {
     viewModelScope.launch {
-      val prefs = preferencesStore.preferencesFlow.first()
-      val savedFolder = prefs.lastFolder ?: return@launch
-      val uri = Uri.parse(savedFolder.treeUriString)
-      if (videoScanner.hasPersistedReadPermission(uri)) {
-        val canWrite = videoScanner.hasPersistedWritePermission(uri)
+      val prefs = runCatching { preferencesStore.preferencesFlow.first() }.getOrNull()
+      val savedFolder = prefs?.lastFolder ?: return@launch
+      val uri = runCatching { Uri.parse(savedFolder.treeUriString) }.getOrNull()
+      if (uri == null) {
+        hasWritePermissionFlow.value = false
+        scanStatusFlow.value = ScanStatus.Error(
+          "Akses folder \"${savedFolder.displayName}\" perlu diperiksa. Pilih ulang folder tanpa menghapus data."
+        )
+        bannerMessageFlow.value =
+          "Akses folder \"${savedFolder.displayName}\" perlu diperiksa."
+        return@launch
+      }
+
+      val (hasRead, canWrite) = withContext(ioDispatcher) {
+        val read = runCatching { videoScanner.hasPersistedReadPermission(uri) }.getOrDefault(false)
+        val write = if (read) {
+          runCatching { videoScanner.hasPersistedWritePermission(uri) }.getOrDefault(false)
+        } else {
+          false
+        }
+        read to write
+      }
+
+      if (hasRead) {
         hasWritePermissionFlow.value = canWrite
         if (!canWrite) {
           bannerMessageFlow.value =
@@ -523,10 +546,12 @@ class MainViewModel(
         startScanningFolder(uri)
       } else {
         hasWritePermissionFlow.value = false
-        scanStatusFlow.value = ScanStatus.NoFolder
-        preferencesStore.clearLastFolder()
+        // Preserve saved folder & user metadata; prompt user to check SAF permission instead of clearing data
+        scanStatusFlow.value = ScanStatus.Error(
+          "Akses folder \"${savedFolder.displayName}\" perlu diperiksa karena izin SAF tidak aktif atau dicabut. Pilih ulang folder untuk memulihkan akses."
+        )
         bannerMessageFlow.value =
-          "Izin akses untuk folder \"${savedFolder.displayName}\" sudah kedaluwarsa. Silakan pilih folder lagi."
+          "Akses folder \"${savedFolder.displayName}\" perlu diperiksa. Data & tag Anda tetap aman."
       }
     }
   }
@@ -545,28 +570,48 @@ class MainViewModel(
       selectedGroupFilterFlow.value = GroupFilter.All
       workingOrderByTagFlow.value = emptyMap()
       dismissedGapTagsFlow.value = emptySet()
-      val writeGranted = videoScanner.takePersistableReadWritePermission(treeUri)
-      val hasRead = videoScanner.hasPersistedReadPermission(treeUri)
-      val hasWrite = writeGranted || videoScanner.hasPersistedWritePermission(treeUri)
+
+      val (hasRead, hasWrite, folderName) = withContext(ioDispatcher) {
+        val writeGranted = runCatching {
+          videoScanner.takePersistableReadWritePermission(treeUri)
+        }.getOrDefault(false)
+        val read = runCatching {
+          videoScanner.hasPersistedReadPermission(treeUri)
+        }.getOrDefault(false)
+        val write = writeGranted || runCatching {
+          videoScanner.hasPersistedWritePermission(treeUri)
+        }.getOrDefault(false)
+        val resolvedName = runCatching {
+          videoScanner.resolveFolderName(treeUri)
+        }.getOrDefault("Folder Video")
+        Triple(read, write, resolvedName)
+      }
+
       hasWritePermissionFlow.value = hasWrite
 
       if (!hasRead) {
-        bannerMessageFlow.value = "Gagal menyimpan izin akses permanen untuk folder ini."
+        bannerMessageFlow.value = "Izin permanen tidak tersedia; folder tetap dicoba dibuka dalam sesi ini."
       } else if (!hasWrite) {
         bannerMessageFlow.value =
           "Folder dibuka dalam mode baca saja karena penyedia penyimpanan tidak memberi izin tulis."
       }
 
-      val folderName = videoScanner.resolveFolderName(treeUri)
-      preferencesStore.saveLastFolder(treeUri.toString(), folderName)
+      runCatching {
+        preferencesStore.saveLastFolder(treeUri.toString(), folderName)
+      }
       startScanningFolder(treeUri)
     }
   }
 
   fun rescanCurrentFolder() {
     val currentUriStr = uiState.value.folderInfo?.treeUriString ?: return
+    val parsedUri = runCatching { Uri.parse(currentUriStr) }.getOrNull()
+    if (parsedUri == null) {
+      scanStatusFlow.value = ScanStatus.Error("URI folder tersimpan tidak valid. Silakan pilih ulang folder.")
+      return
+    }
     bannerMessageFlow.value = null
-    startScanningFolder(Uri.parse(currentUriStr))
+    startScanningFolder(parsedUri)
   }
 
   private fun startScanningFolder(treeUri: Uri) {
@@ -575,25 +620,36 @@ class MainViewModel(
       rawVideosFlow.value = emptyList()
       scanStatusFlow.value = ScanStatus.Scanning(0)
 
-      videoScanner.scanFolder(treeUri).collect { event ->
-        when (event) {
-          is ScanEvent.Progress -> {
-            scanStatusFlow.value = ScanStatus.Scanning(event.discoveredCount)
-          }
-          is ScanEvent.PartialBatch -> {
-            rawVideosFlow.value = event.videos
-          }
-          is ScanEvent.Completed -> {
-            rawVideosFlow.value = event.videos
-            scanStatusFlow.value = ScanStatus.Ready
-            cacheSizeBytesFlow.value = thumbnailLoader.calculateDiskCacheBytes()
-            tagStore.reconcileScannedFolder(treeUri.toString(), event.videos)
-          }
-          is ScanEvent.Failed -> {
-            scanStatusFlow.value = ScanStatus.Error(event.message)
+      videoScanner.scanFolder(treeUri)
+        .catch { error ->
+          if (error is CancellationException) throw error
+          scanStatusFlow.value = ScanStatus.Error(
+            "Akses folder perlu diperiksa (${error.localizedMessage ?: error.javaClass.simpleName}). Data pengguna tetap aman."
+          )
+        }
+        .collect { event ->
+          when (event) {
+            is ScanEvent.Progress -> {
+              scanStatusFlow.value = ScanStatus.Scanning(event.discoveredCount)
+            }
+            is ScanEvent.PartialBatch -> {
+              rawVideosFlow.value = event.videos
+            }
+            is ScanEvent.Completed -> {
+              rawVideosFlow.value = event.videos
+              scanStatusFlow.value = ScanStatus.Ready
+              cacheSizeBytesFlow.value = withContext(ioDispatcher) {
+                runCatching { thumbnailLoader.calculateDiskCacheBytes() }.getOrDefault(0L)
+              }
+              runCatching {
+                tagStore.reconcileScannedFolder(treeUri.toString(), event.videos)
+              }
+            }
+            is ScanEvent.Failed -> {
+              scanStatusFlow.value = ScanStatus.Error(event.message)
+            }
           }
         }
-      }
     }
   }
 
@@ -679,12 +735,158 @@ class MainViewModel(
     }
   }
 
+  private fun resolveLatestVideo(video: VideoItem): VideoItem {
+    val currentList = rawVideosFlow.value
+    return currentList.firstOrNull { it.uriString == video.uriString }
+      ?: currentList.firstOrNull { video.documentId.isNotBlank() && it.documentId == video.documentId }
+      ?: currentList.firstOrNull { !video.internalVideoId.isNullOrBlank() && it.internalVideoId == video.internalVideoId }
+      ?: video
+  }
+
   fun setHomePreviewVideo(video: VideoItem?) {
-    homePreviewVideoKeyFlow.value = video?.let { stablePreviewKey(it) }
+    if (video == null) {
+      homePreviewVideoKeyFlow.value = null
+      return
+    }
+    val latest = resolveLatestVideo(video)
+    val context = appContext
+    if (context == null) {
+      homePreviewVideoKeyFlow.value = stablePreviewKey(latest)
+      return
+    }
+    viewModelScope.launch {
+      val check = withContext(ioDispatcher) {
+        validateSafVideoUri(
+          context = context,
+          rawUriString = latest.uriString,
+          activeFolderTreeUriString = uiState.value.folderInfo?.treeUriString,
+          documentId = latest.documentId,
+        )
+      }
+      when (check) {
+        is SafPlaybackCheckResult.Ready -> {
+          val resolvedUri = check.playableUri.toString()
+          if (resolvedUri != latest.uriString || latest.loadErrorMessage != null) {
+            rawVideosFlow.value = rawVideosFlow.value.map { item ->
+              if (item.uriString == latest.uriString) {
+                item.copy(uriString = resolvedUri, loadErrorMessage = null)
+              } else {
+                item
+              }
+            }
+          }
+          homePreviewVideoKeyFlow.value = stablePreviewKey(latest)
+        }
+        is SafPlaybackCheckResult.Error -> {
+          rawVideosFlow.value = rawVideosFlow.value.map { item ->
+            if (item.uriString == latest.uriString) {
+              item.copy(loadErrorMessage = check.message)
+            } else {
+              item
+            }
+          }
+          bannerMessageFlow.value = "${latest.name}: ${check.message}"
+        }
+      }
+    }
   }
 
   fun setReorderPreviewVideo(video: VideoItem?) {
-    reorderPreviewVideoKeyFlow.value = video?.let { stablePreviewKey(it) }
+    if (video == null) {
+      reorderPreviewVideoKeyFlow.value = null
+      return
+    }
+    val latest = resolveLatestVideo(video)
+    val context = appContext
+    if (context == null) {
+      reorderPreviewVideoKeyFlow.value = stablePreviewKey(latest)
+      return
+    }
+    viewModelScope.launch {
+      val check = withContext(ioDispatcher) {
+        validateSafVideoUri(
+          context = context,
+          rawUriString = latest.uriString,
+          activeFolderTreeUriString = uiState.value.folderInfo?.treeUriString,
+          documentId = latest.documentId,
+        )
+      }
+      when (check) {
+        is SafPlaybackCheckResult.Ready -> {
+          val resolvedUri = check.playableUri.toString()
+          if (resolvedUri != latest.uriString || latest.loadErrorMessage != null) {
+            rawVideosFlow.value = rawVideosFlow.value.map { item ->
+              if (item.uriString == latest.uriString) {
+                item.copy(uriString = resolvedUri, loadErrorMessage = null)
+              } else {
+                item
+              }
+            }
+          }
+          reorderPreviewVideoKeyFlow.value = stablePreviewKey(latest)
+        }
+        is SafPlaybackCheckResult.Error -> {
+          rawVideosFlow.value = rawVideosFlow.value.map { item ->
+            if (item.uriString == latest.uriString) {
+              item.copy(loadErrorMessage = check.message)
+            } else {
+              item
+            }
+          }
+          bannerMessageFlow.value = "${latest.name}: ${check.message}"
+        }
+      }
+    }
+  }
+
+  fun requestOpenPlayer(
+    video: VideoItem,
+    onReady: (VideoItem) -> Unit,
+  ) {
+    val latest = resolveLatestVideo(video)
+    val context = appContext
+    if (context == null) {
+      homePreviewVideoKeyFlow.value = null
+      reorderPreviewVideoKeyFlow.value = null
+      onReady(latest)
+      return
+    }
+
+    viewModelScope.launch {
+      val check = withContext(ioDispatcher) {
+        validateSafVideoUri(
+          context = context,
+          rawUriString = latest.uriString,
+          activeFolderTreeUriString = uiState.value.folderInfo?.treeUriString,
+          documentId = latest.documentId,
+        )
+      }
+      when (check) {
+        is SafPlaybackCheckResult.Ready -> {
+          // Stop any active inline preview player before navigating to fullscreen player
+          homePreviewVideoKeyFlow.value = null
+          reorderPreviewVideoKeyFlow.value = null
+          val resolvedUri = check.playableUri.toString()
+          val playableVideo = latest.copy(uriString = resolvedUri, loadErrorMessage = null)
+          if (resolvedUri != latest.uriString || latest.loadErrorMessage != null) {
+            rawVideosFlow.value = rawVideosFlow.value.map { item ->
+              if (item.uriString == latest.uriString) playableVideo else item
+            }
+          }
+          onReady(playableVideo)
+        }
+        is SafPlaybackCheckResult.Error -> {
+          rawVideosFlow.value = rawVideosFlow.value.map { item ->
+            if (item.uriString == latest.uriString) {
+              item.copy(loadErrorMessage = check.message)
+            } else {
+              item
+            }
+          }
+          bannerMessageFlow.value = "${latest.name}: ${check.message}"
+        }
+      }
+    }
   }
 
   // --- Phase 2: Tag Manager & Multi-Select Actions ---

@@ -46,8 +46,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,9 +64,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.RenameNumberingEngine
+import com.example.data.ThumbnailLoadOutcome
 import com.example.data.VideoFormatValidator
 import com.example.data.VideoThumbnailLoader
 import com.example.model.VideoItem
+import kotlinx.coroutines.CancellationException
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.ElectricBlueContainer
@@ -85,7 +89,7 @@ import com.example.ui.theme.TextWhite
 private sealed interface ThumbnailLoadState {
   data object Loading : ThumbnailLoadState
   data class Loaded(val bitmap: ImageBitmap) : ThumbnailLoadState
-  data object Unavailable : ThumbnailLoadState
+  data class Unavailable(val reason: String? = null) : ThumbnailLoadState
 }
 
 @Composable
@@ -95,22 +99,42 @@ fun VideoThumbnailBox(
   onPlayClick: () -> Unit,
   modifier: Modifier = Modifier,
   showPlayCenterBadge: Boolean = true,
+  onThumbnailStatusChanged: ((String?) -> Unit)? = null,
 ) {
   val thumbState by produceState<ThumbnailLoadState>(
     initialValue = ThumbnailLoadState.Loading,
     key1 = video.uriString,
     key2 = video.lastModifiedMs,
+    key3 = video.loadErrorMessage,
   ) {
+    if (!video.loadErrorMessage.isNullOrBlank()) {
+      value = ThumbnailLoadState.Unavailable(video.loadErrorMessage)
+      onThumbnailStatusChanged?.invoke(video.loadErrorMessage)
+      return@produceState
+    }
+
     value = ThumbnailLoadState.Loading
-    val bmp = thumbnailLoader.loadThumbnail(
-      uriString = video.uriString,
-      sizeBytes = video.sizeBytes,
-      lastModifiedMs = video.lastModifiedMs,
-    )
-    value = if (bmp != null) {
-      ThumbnailLoadState.Loaded(bmp)
-    } else {
-      ThumbnailLoadState.Unavailable
+    val outcome = try {
+      thumbnailLoader.loadThumbnailOutcome(
+        uriString = video.uriString,
+        sizeBytes = video.sizeBytes,
+        lastModifiedMs = video.lastModifiedMs,
+      )
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (_: Throwable) {
+      ThumbnailLoadOutcome.Failed("Pratinjau gagal dimuat")
+    }
+
+    value = when (outcome) {
+      is ThumbnailLoadOutcome.Loaded -> {
+        onThumbnailStatusChanged?.invoke(null)
+        ThumbnailLoadState.Loaded(outcome.bitmap)
+      }
+      is ThumbnailLoadOutcome.Failed -> {
+        onThumbnailStatusChanged?.invoke(outcome.shortReason)
+        ThumbnailLoadState.Unavailable(outcome.shortReason)
+      }
     }
   }
 
@@ -155,7 +179,7 @@ fun VideoThumbnailBox(
           Icon(
             imageVector = Icons.Filled.Movie,
             contentDescription = null,
-            tint = ElectricBlueBright.copy(alpha = 0.45f),
+            tint = if (state.reason != null) ErrorCoral.copy(alpha = 0.55f) else ElectricBlueBright.copy(alpha = 0.45f),
             modifier = Modifier.size(32.dp),
           )
         }
@@ -264,6 +288,8 @@ fun VideoGridCard(
   onDeleteClick: () -> Unit = {},
 ) {
   val detectedNumber = remember(video.name) { RenameNumberingEngine.extractEpisodeNumber(video.name) }
+  var thumbErrorMessage by remember(video.uriString, video.lastModifiedMs) { mutableStateOf<String?>(null) }
+  val displayError = video.loadErrorMessage ?: thumbErrorMessage
 
   Surface(
     modifier = modifier
@@ -280,6 +306,7 @@ fun VideoGridCard(
       color = when {
         isSelected -> GoldenAmber
         isPreviewing -> ElectricBlueBright
+        !displayError.isNullOrBlank() -> ErrorCoral.copy(alpha = 0.6f)
         else -> NavyBorder
       },
     ),
@@ -293,6 +320,7 @@ fun VideoGridCard(
           video = video,
           thumbnailLoader = thumbnailLoader,
           onPlayClick = onPlayClick,
+          onThumbnailStatusChanged = { reason -> thumbErrorMessage = reason },
           modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(16f / 10f),
@@ -347,6 +375,17 @@ fun VideoGridCard(
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier.height(40.dp),
       )
+
+      if (!displayError.isNullOrBlank()) {
+        Text(
+          text = displayError,
+          style = MaterialTheme.typography.labelSmall,
+          color = ErrorCoral,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.testTag("video_error_${video.documentId}"),
+        )
+      }
 
       VideoTagBadge(
         video = video,
@@ -454,6 +493,8 @@ fun VideoListRow(
   onDeleteClick: () -> Unit = {},
 ) {
   val detectedNumber = remember(video.name) { RenameNumberingEngine.extractEpisodeNumber(video.name) }
+  var thumbErrorMessage by remember(video.uriString, video.lastModifiedMs) { mutableStateOf<String?>(null) }
+  val displayError = video.loadErrorMessage ?: thumbErrorMessage
 
   Surface(
     modifier = modifier
@@ -471,6 +512,7 @@ fun VideoListRow(
       color = when {
         isSelected -> GoldenAmber
         isPreviewing -> ElectricBlueBright
+        !displayError.isNullOrBlank() -> ErrorCoral.copy(alpha = 0.6f)
         else -> NavyBorder
       },
     ),
@@ -504,6 +546,7 @@ fun VideoListRow(
           thumbnailLoader = thumbnailLoader,
           onPlayClick = onPlayClick,
           showPlayCenterBadge = false,
+          onThumbnailStatusChanged = { reason -> thumbErrorMessage = reason },
           modifier = Modifier
             .width(92.dp)
             .aspectRatio(16f / 10f),
@@ -521,6 +564,17 @@ fun VideoListRow(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
           )
+
+          if (!displayError.isNullOrBlank()) {
+            Text(
+              text = displayError,
+              style = MaterialTheme.typography.labelSmall,
+              color = ErrorCoral,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.testTag("video_error_${video.documentId}"),
+            )
+          }
 
           Row(
             verticalAlignment = Alignment.CenterVertically,

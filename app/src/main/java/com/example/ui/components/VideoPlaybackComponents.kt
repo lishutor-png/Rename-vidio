@@ -327,52 +327,48 @@ fun CompactInlineVideoPreviewCard(
   var playerErrorMessage by remember { mutableStateOf<String?>(null) }
   var retryNonce by remember { mutableIntStateOf(0) }
 
-  // Single managed ExoPlayer instance for ReorderScreen quick preview
-  val exoPlayer = remember {
-    val audioAttributes = AudioAttributes.Builder()
-      .setUsage(C.USAGE_MEDIA)
-      .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-      .build()
-    ExoPlayer.Builder(context).build().apply {
-      setAudioAttributes(audioAttributes, true)
-      setHandleAudioBecomingNoisy(true)
-    }
-  }
+  // Single managed ExoPlayer instance, created lazily ONLY after SAF URI validation succeeds
+  var exoPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
 
-  // Attach listener first and release cleanly when leaving ReorderScreen
+  // Attach listener and release cleanly when leaving screen
   DisposableEffect(exoPlayer) {
-    val listener = object : Player.Listener {
-      override fun onIsPlayingChanged(playing: Boolean) {
-        isPlaying = playing
-      }
-
-      override fun onPlaybackStateChanged(playbackState: Int) {
-        isBuffering = playbackState == Player.STATE_BUFFERING
-        if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
-          val dur = exoPlayer.duration
-          if (dur > 0L) durationMs = dur
+    val activePlayer = exoPlayer
+    if (activePlayer == null) {
+      onDispose { }
+    } else {
+      val listener = object : Player.Listener {
+        override fun onIsPlayingChanged(playing: Boolean) {
+          isPlaying = playing
         }
-        if (playbackState == Player.STATE_ENDED) {
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+          isBuffering = playbackState == Player.STATE_BUFFERING
+          if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
+            val dur = activePlayer.duration
+            if (dur > 0L) durationMs = dur
+          }
+          if (playbackState == Player.STATE_ENDED) {
+            isPlaying = false
+          }
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+          currentSpeed = playbackParameters.speed
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
           isPlaying = false
+          isBuffering = false
+          runCatching { activePlayer.stop() }
+          playerErrorMessage = buildFriendlyPlaybackError(error)
         }
       }
-
-      override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
-        currentSpeed = playbackParameters.speed
+      activePlayer.addListener(listener)
+      onDispose {
+        runCatching { activePlayer.stop() }
+        runCatching { activePlayer.removeListener(listener) }
+        runCatching { activePlayer.release() }
       }
-
-      override fun onPlayerError(error: PlaybackException) {
-        isPlaying = false
-        isBuffering = false
-        exoPlayer.stop()
-        playerErrorMessage = buildFriendlyPlaybackError(error)
-      }
-    }
-    exoPlayer.addListener(listener)
-    onDispose {
-      exoPlayer.stop()
-      exoPlayer.removeListener(listener)
-      exoPlayer.release()
     }
   }
 
@@ -380,7 +376,7 @@ fun CompactInlineVideoPreviewCard(
   DisposableEffect(lifecycleOwner, exoPlayer) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-        exoPlayer.pause()
+        runCatching { exoPlayer?.pause() }
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -391,14 +387,16 @@ fun CompactInlineVideoPreviewCard(
 
   LaunchedEffect(isCollapsed) {
     if (isCollapsed) {
-      exoPlayer.pause()
+      runCatching { exoPlayer?.pause() }
     }
   }
 
-  // Stop previous video and switch cleanly whenever selected video changes or user retries
+  // Validate URI BEFORE constructing/preparing ExoPlayer; reuse single player instance across switches
   LaunchedEffect(selectedVideo.uriString, activeFolderTreeUriString, retryNonce) {
-    exoPlayer.stop()
-    exoPlayer.clearMediaItems()
+    runCatching {
+      exoPlayer?.stop()
+      exoPlayer?.clearMediaItems()
+    }
     isPlaying = false
     isBuffering = true
     durationMs = 0L
@@ -421,21 +419,48 @@ fun CompactInlineVideoPreviewCard(
         playerErrorMessage = check.message
       }
       is SafPlaybackCheckResult.Ready -> {
-        exoPlayer.volume = if (isMuted) 0f else 1f
-        exoPlayer.setMediaItem(MediaItem.fromUri(check.playableUri))
-        exoPlayer.setPlaybackSpeed(currentSpeed)
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = !isCollapsed
+        val activePlayer = exoPlayer ?: runCatching {
+          val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+          ExoPlayer.Builder(context).build().apply {
+            setAudioAttributes(audioAttributes, true)
+            setHandleAudioBecomingNoisy(true)
+          }
+        }.getOrElse { err ->
+          isBuffering = false
+          isPlaying = false
+          playerErrorMessage =
+            "Pemutar gagal diinisialisasi (${err.localizedMessage ?: err.javaClass.simpleName})."
+          return@LaunchedEffect
+        }.also { created ->
+          exoPlayer = created
+        }
+
+        runCatching {
+          activePlayer.volume = if (isMuted) 0f else 1f
+          activePlayer.setMediaItem(MediaItem.fromUri(check.playableUri))
+          activePlayer.setPlaybackSpeed(currentSpeed)
+          activePlayer.prepare()
+          activePlayer.playWhenReady = !isCollapsed
+        }.onFailure { err ->
+          isBuffering = false
+          isPlaying = false
+          playerErrorMessage =
+            "Gagal memuat video (${err.localizedMessage ?: err.javaClass.simpleName})."
+        }
       }
     }
   }
 
   // Poll timeline position smoothly while active
   LaunchedEffect(exoPlayer, isPlaying, isScrubbing) {
+    val activePlayer = exoPlayer ?: return@LaunchedEffect
     while (true) {
       if (!isScrubbing) {
-        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-        val dur = exoPlayer.duration
+        positionMs = activePlayer.currentPosition.coerceAtLeast(0L)
+        val dur = activePlayer.duration
         if (dur > 0L) durationMs = dur
       }
       delay(if (isPlaying) 200L else 500L)
@@ -504,7 +529,7 @@ fun CompactInlineVideoPreviewCard(
 
         IconButton(
           onClick = {
-            exoPlayer.pause()
+            runCatching { exoPlayer?.pause() }
             onOpenFullscreen(selectedVideo)
           },
           modifier = Modifier
@@ -522,8 +547,10 @@ fun CompactInlineVideoPreviewCard(
 
         IconButton(
           onClick = {
-            exoPlayer.stop()
-            exoPlayer.clearMediaItems()
+            runCatching {
+              exoPlayer?.stop()
+              exoPlayer?.clearMediaItems()
+            }
             onClearPreview()
           },
           modifier = Modifier
@@ -579,12 +606,14 @@ fun CompactInlineVideoPreviewCard(
           .testTag("quick_preview_viewport"),
         contentAlignment = Alignment.Center,
       ) {
-        ContentFrame(
-          player = exoPlayer,
-          modifier = Modifier.fillMaxSize(),
-          surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
-          contentScale = ContentScale.Fit,
-        )
+        exoPlayer?.let { activePlayer ->
+          ContentFrame(
+            player = activePlayer,
+            modifier = Modifier.fillMaxSize(),
+            surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
+            contentScale = ContentScale.Fit,
+          )
+        }
 
         if (isBuffering && playerErrorMessage == null) {
           CircularProgressIndicator(
@@ -668,15 +697,16 @@ fun CompactInlineVideoPreviewCard(
       ) {
         IconButton(
           onClick = {
-            if (playerErrorMessage != null) {
+            val activePlayer = exoPlayer
+            if (playerErrorMessage != null || activePlayer == null) {
               retryNonce++
-            } else if (exoPlayer.playbackState == Player.STATE_ENDED) {
-              exoPlayer.seekTo(0L)
-              exoPlayer.play()
-            } else if (exoPlayer.isPlaying) {
-              exoPlayer.pause()
+            } else if (activePlayer.playbackState == Player.STATE_ENDED) {
+              activePlayer.seekTo(0L)
+              activePlayer.play()
+            } else if (activePlayer.isPlaying) {
+              activePlayer.pause()
             } else {
-              exoPlayer.play()
+              activePlayer.play()
             }
           },
           modifier = Modifier
@@ -708,12 +738,12 @@ fun CompactInlineVideoPreviewCard(
             scrubPositionMs = value.toLong()
           },
           onValueChangeFinished = {
-            exoPlayer.seekTo(scrubPositionMs)
+            exoPlayer?.seekTo(scrubPositionMs)
             positionMs = scrubPositionMs
             isScrubbing = false
           },
           valueRange = 0f..sliderMax,
-          enabled = durationMs > 0L && playerErrorMessage == null,
+          enabled = durationMs > 0L && playerErrorMessage == null && exoPlayer != null,
           modifier = Modifier
             .weight(1f)
             .height(28.dp)
@@ -738,7 +768,7 @@ fun CompactInlineVideoPreviewCard(
           onClick = {
             val nextMuted = !isMuted
             isMuted = nextMuted
-            exoPlayer.volume = if (nextMuted) 0f else 1f
+            exoPlayer?.volume = if (nextMuted) 0f else 1f
           },
           modifier = Modifier
             .minimumInteractiveComponentSize()
@@ -779,8 +809,11 @@ fun CompactInlineVideoPreviewCard(
               .height(30.dp)
               .clip(RoundedCornerShape(8.dp))
               .clickable {
-                exoPlayer.setPlaybackSpeed(speed)
-                currentSpeed = exoPlayer.playbackParameters.speed
+                currentSpeed = speed
+                exoPlayer?.let { player ->
+                  player.setPlaybackSpeed(speed)
+                  currentSpeed = player.playbackParameters.speed
+                }
               }
               .testTag("quick_preview_speed_$speedLabel"),
             shape = RoundedCornerShape(8.dp),
