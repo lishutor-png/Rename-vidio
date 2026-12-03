@@ -6,12 +6,20 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import com.example.model.TagBackupEntry
 import kotlinx.coroutines.flow.Flow
 
 data class TagUsageProjection(
   val tagId: String,
   val totalCount: Int,
   val inspectionCount: Int,
+)
+
+data class TagImportCounts(
+  val importedNewCount: Int,
+  val updatedExistingCount: Int,
+  val skippedDuplicateCount: Int,
+  val regeneratedIdCount: Int,
 )
 
 @Dao
@@ -130,6 +138,19 @@ interface TagDao {
   }
 
   @Transaction
+  suspend fun compactManualOrderForTag(
+    treeUriString: String,
+    tagId: String,
+  ) {
+    val remaining = getAssignmentsForTreeAndTag(treeUriString, tagId)
+    if (remaining.isEmpty()) return
+    val compacted = remaining.mapIndexed { index, entity ->
+      entity.copy(manualOrderIndex = index)
+    }
+    upsertAssignments(compacted)
+  }
+
+  @Transaction
   suspend fun updateAssignmentAfterPhysicalRename(
     oldUriString: String,
     newUriString: String,
@@ -229,5 +250,64 @@ interface TagDao {
       deleteAssignmentByUri(oldUri)
     }
     upsertAssignments(updated)
+  }
+
+  @Transaction
+  suspend fun importTagsAtomic(
+    entries: List<TagBackupEntry>,
+    updateExisting: Boolean,
+    nowMs: Long,
+  ): TagImportCounts {
+    var importedNewCount = 0
+    var updatedExistingCount = 0
+    var skippedDuplicateCount = 0
+    var regeneratedIdCount = 0
+
+    for (entry in entries) {
+      val existingByName = findByNormalizedName(entry.normalizedName)
+      if (existingByName != null) {
+        if (!updateExisting) {
+          skippedDuplicateCount++
+        } else {
+          // Use @Update (never REPLACE) so existing video_tag_assignments FK links stay intact
+          updateTag(
+            existingByName.copy(
+              name = entry.name,
+              normalizedName = entry.normalizedName,
+              createdAtMs = minOf(existingByName.createdAtMs, entry.createdAtMs),
+              updatedAtMs = maxOf(entry.updatedAtMs, nowMs),
+            )
+          )
+          updatedExistingCount++
+        }
+      } else {
+        var resolvedId = entry.id.trim()
+        if (resolvedId.isBlank() || getTagById(resolvedId) != null) {
+          var candidate = java.util.UUID.randomUUID().toString()
+          while (getTagById(candidate) != null) {
+            candidate = java.util.UUID.randomUUID().toString()
+          }
+          resolvedId = candidate
+          regeneratedIdCount++
+        }
+        insertTag(
+          TagEntity(
+            id = resolvedId,
+            name = entry.name,
+            normalizedName = entry.normalizedName,
+            createdAtMs = entry.createdAtMs,
+            updatedAtMs = entry.updatedAtMs,
+          )
+        )
+        importedNewCount++
+      }
+    }
+
+    return TagImportCounts(
+      importedNewCount = importedNewCount,
+      updatedExistingCount = updatedExistingCount,
+      skippedDuplicateCount = skippedDuplicateCount,
+      regeneratedIdCount = regeneratedIdCount,
+    )
   }
 }

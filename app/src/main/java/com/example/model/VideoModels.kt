@@ -237,3 +237,196 @@ sealed interface ScanStatus {
   data object Ready : ScanStatus
   data class Error(val message: String) : ScanStatus
 }
+
+// --- Phase 5: Video Management, Grouping, Flexible Numbering, Tag Backup, Bulk Rename & Delete ---
+
+enum class NumberingStyle(val title: String, val description: String) {
+  KEEP_ORIGINAL_EPISODE(
+    title = "Pertahankan Nomor Episode Asli",
+    description = "Deteksi & pertahankan angka episode asli file tanpa mengisi celah; angka tak dikenal/ambigu ditandai untuk pemeriksaan.",
+  ),
+  SEQUENTIAL_FROM_START(
+    title = "Urut dari Nomor Awal",
+    description = "Nomor berurutan mulai dari angka & lebar digit pilihan Anda (contoh: 001, 002… atau 023, 024, 025).",
+  ),
+  PRESERVE_SAFE_NUMBER(
+    title = "Nomor Tetap (Aman)",
+    description = "Pertahankan nomor lama & beri nomor baru yang aman tanpa mengubah file lainnya.",
+  ),
+}
+
+enum class RenameSeparator(val symbol: String, val label: String) {
+  UNDERSCORE("_", "Garis Bawah (_)") ,
+  SPACE(" ", "Spasi ( )"),
+  DASH("-", "Tanda Hubung (-)"),
+}
+
+sealed interface GroupFilter {
+  data object All : GroupFilter
+  data object Ungrouped : GroupFilter
+  data class ByTag(val tagId: String) : GroupFilter
+}
+
+data class BulkRenameEpisodeDraft(
+  val video: VideoItem,
+  val detectedEpisodeNumber: Int?,
+  val manualNumberInput: String,
+  val isAmbiguous: Boolean = false,
+  val inspectionNote: String? = null,
+  val isManuallyConfirmed: Boolean = false,
+)
+
+data class BulkRenameConfig(
+  val sourceTagId: String?,
+  val targetVideos: List<VideoItem>,
+  val basePrefix: String,
+  val separator: RenameSeparator = RenameSeparator.UNDERSCORE,
+  val numberingStyle: NumberingStyle = NumberingStyle.KEEP_ORIGINAL_EPISODE,
+  val startNumber: Int = 1,
+  val digitWidth: Int = 3,
+  val episodeDrafts: List<BulkRenameEpisodeDraft> = emptyList(),
+)
+
+sealed interface BulkRenameFlowState {
+  data object Idle : BulkRenameFlowState
+  data class Configuring(
+    val config: BulkRenameConfig,
+    val validationError: String? = null,
+  ) : BulkRenameFlowState
+  data class PreparingPreview(
+    val title: String,
+    val totalCount: Int,
+  ) : BulkRenameFlowState
+  data class PreviewReady(
+    val config: BulkRenameConfig,
+    val syntheticTag: TagItem,
+    val items: List<SequentialRenumberPreviewItem>,
+    val changedCount: Int,
+  ) : BulkRenameFlowState
+  data class Running(
+    val title: String,
+    val stageLabel: String,
+    val currentIndex: Int,
+    val totalCount: Int,
+    val currentFileName: String,
+  ) : BulkRenameFlowState
+  data class Completed(
+    val title: String,
+    val outcome: RenumberFlowState.Completed,
+  ) : BulkRenameFlowState
+  data class ConflictDetected(
+    val title: String,
+    val reasons: List<String>,
+  ) : BulkRenameFlowState
+  data class WritePermissionRequired(
+    val folderDisplayName: String,
+    val reason: String,
+  ) : BulkRenameFlowState
+}
+
+sealed interface IndividualRenameFlowState {
+  data object Idle : IndividualRenameFlowState
+  data class Editing(
+    val video: VideoItem,
+    val currentBaseName: String,
+    val extensionWithDot: String,
+    val errorMessage: String? = null,
+    val isSubmitting: Boolean = false,
+  ) : IndividualRenameFlowState
+  data class WritePermissionRequired(
+    val folderDisplayName: String,
+    val reason: String,
+  ) : IndividualRenameFlowState
+}
+
+data class DeleteFileResult(
+  val videoName: String,
+  val uriString: String,
+  val succeeded: Boolean,
+  val errorMessage: String? = null,
+)
+
+sealed interface DeleteFlowState {
+  data object Idle : DeleteFlowState
+  data class Confirming(
+    val videos: List<VideoItem>,
+    val hasActivePlayback: Boolean,
+  ) : DeleteFlowState
+  data class Running(
+    val currentIndex: Int,
+    val totalCount: Int,
+    val currentFileName: String,
+  ) : DeleteFlowState
+  data class Completed(
+    val results: List<DeleteFileResult>,
+    val successCount: Int,
+    val failedCount: Int,
+  ) : DeleteFlowState
+  data class WritePermissionRequired(
+    val folderDisplayName: String,
+    val reason: String,
+  ) : DeleteFlowState
+}
+
+// --- Phase 5E: Tag JSON Export / Import Models ---
+
+enum class TagBackupDuplicatePolicy(val title: String, val description: String) {
+  SKIP_DUPLICATES(
+    title = "Lewati Tag Duplikat",
+    description = "Pertahankan tag yang sudah ada di perangkat dan hanya tambahkan tag baru.",
+  ),
+  UPDATE_EXISTING(
+    title = "Perbarui Informasi Tag yang Ada",
+    description = "Perbarui penulisan nama & metadata tag yang cocok tanpa mengubah relasi video yang sudah ada.",
+  ),
+}
+
+data class TagBackupEntry(
+  val id: String,
+  val name: String,
+  val normalizedName: String,
+  val createdAtMs: Long,
+  val updatedAtMs: Long,
+)
+
+data class TagImportPreview(
+  val fileName: String,
+  val schemaVersion: Int,
+  val exportedAtMs: Long?,
+  val entries: List<TagBackupEntry>,
+  val newTagCount: Int,
+  val duplicateNameCount: Int,
+  val idCollisionCount: Int,
+  val duplicateNamesSample: List<String>,
+)
+
+data class TagImportResult(
+  val importedNewCount: Int,
+  val updatedExistingCount: Int,
+  val skippedDuplicateCount: Int,
+  val regeneratedIdCount: Int,
+)
+
+sealed interface TagBackupFlowState {
+  data object Idle : TagBackupFlowState
+  data object Exporting : TagBackupFlowState
+  data class ExportCompleted(
+    val fileName: String,
+    val tagCount: Int,
+  ) : TagBackupFlowState
+  data object ValidatingImport : TagBackupFlowState
+  data class ImportPreviewReady(
+    val preview: TagImportPreview,
+    val policy: TagBackupDuplicatePolicy = TagBackupDuplicatePolicy.SKIP_DUPLICATES,
+  ) : TagBackupFlowState
+  data object Importing : TagBackupFlowState
+  data class ImportCompleted(
+    val result: TagImportResult,
+  ) : TagBackupFlowState
+  data class Failed(
+    val title: String,
+    val reason: String,
+  ) : TagBackupFlowState
+}
+
+

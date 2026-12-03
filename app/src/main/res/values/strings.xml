@@ -49,4 +49,17 @@
     <string name="player_error_desc">Format codec video tidak didukung oleh perangkat ini atau akses file terputus.</string>
     <string name="quick_preview_title">Pratinjau Cepat Video</string>
     <string name="quick_preview_empty_hint">Ketuk thumbnail atau tombol Pratinjau pada video di bawah untuk memutar cepat di sini.</string>
+    <string name="action_delete_selected">Hapus Terpilih</string>
+    <string name="action_preview">Pratinjau</string>
+    <string name="action_bulk_rename">Rename Massal</string>
+    <string name="action_new_group">Kelompok Baru</string>
+    <string name="action_select_group_videos">Pilih Semua di Kelompok</string>
+    <string name="delete_confirm_title">Hapus Video Permanen?</string>
+    <string name="delete_progress_title">Menghapus Video…</string>
+    <string name="delete_result_title">Hasil Penghapusan Video</string>
+    <string name="individual_rename_title">Ubah Nama Video</string>
+    <string name="bulk_rename_title">Rename Massal &amp; Penomoran</string>
+    <string name="tag_backup_title">Backup Tag (JSON)</string>
+    <string name="action_export_tags">Ekspor Tag</string>
+    <string name="action_import_tags">Impor Tag</string>
 </resources>

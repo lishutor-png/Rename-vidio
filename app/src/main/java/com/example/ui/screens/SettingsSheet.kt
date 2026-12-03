@@ -115,7 +115,7 @@ fun SettingsBottomSheet(
 
           SettingsNumberingModeRow(
             title = "Nomor Berurutan (Sequential Renumber)",
-            description = "Urutan tampilan menjadi dasar nomor 001, 002, 003… Perubahan nomor file fisik hanya dijalankan setelah Anda konfirmasi.",
+            description = "Urutan tampilan menjadi dasar nomor 001, 002, 003… Di menu Rename Massal Anda juga dapat mengatur nomor awal kustom, lebar digit, atau mempertahankan nomor episode asli.",
             selected = numberingMode == NumberingMode.SEQUENTIAL_RENUMBER,
             onClick = { onSelectNumberingMode(NumberingMode.SEQUENTIAL_RENUMBER) },
             modifier = Modifier.testTag("settings_mode_sequential"),
@@ -242,7 +242,7 @@ fun SettingsBottomSheet(
       }
 
       Text(
-        text = "Lish Name Vidio • Smart Video Renamer • Phase 4 Smart Reordering",
+        text = "Lish Name Vidio • Smart Video Renamer • Phase 5",
         style = MaterialTheme.typography.bodySmall,
         color = TextSecondary,
         modifier = Modifier.padding(top = 4.dp, bottom = 8.dp),

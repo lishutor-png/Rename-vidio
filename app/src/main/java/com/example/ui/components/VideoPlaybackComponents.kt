@@ -30,6 +30,8 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
@@ -229,7 +231,6 @@ suspend fun validateSafVideoUri(
   SafPlaybackCheckResult.Error(message)
 }
 
-@OptIn(UnstableApi::class)
 @Composable
 fun QuickReorderVideoPreviewCard(
   selectedVideo: VideoItem?,
@@ -238,53 +239,77 @@ fun QuickReorderVideoPreviewCard(
   onOpenFullscreen: (VideoItem) -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  CompactInlineVideoPreviewCard(
+    selectedVideo = selectedVideo,
+    activeFolderTreeUriString = activeFolderTreeUriString,
+    onClearPreview = onClearPreview,
+    onOpenFullscreen = onOpenFullscreen,
+    showEmptyHintCard = true,
+    modifier = modifier,
+  )
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+fun CompactInlineVideoPreviewCard(
+  selectedVideo: VideoItem?,
+  activeFolderTreeUriString: String?,
+  onClearPreview: () -> Unit,
+  onOpenFullscreen: (VideoItem) -> Unit,
+  modifier: Modifier = Modifier,
+  showEmptyHintCard: Boolean = false,
+  isCollapsed: Boolean = false,
+  onToggleCollapsed: (() -> Unit)? = null,
+) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
 
   if (selectedVideo == null) {
-    Surface(
-      modifier = modifier
-        .fillMaxWidth()
-        .testTag("quick_preview_empty_card"),
-      shape = RoundedCornerShape(16.dp),
-      color = NavyCard,
-      border = BorderStroke(1.dp, NavyBorder),
-    ) {
-      Row(
-        modifier = Modifier
+    if (showEmptyHintCard) {
+      Surface(
+        modifier = modifier
           .fillMaxWidth()
-          .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+          .testTag("quick_preview_empty_card"),
+        shape = RoundedCornerShape(16.dp),
+        color = NavyCard,
+        border = BorderStroke(1.dp, NavyBorder),
       ) {
-        Box(
+        Row(
           modifier = Modifier
-            .size(44.dp, 32.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(ElectricBlueContainer),
-          contentAlignment = Alignment.Center,
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-          Icon(
-            imageVector = Icons.Filled.Movie,
-            contentDescription = null,
-            tint = GoldenAmber,
-            modifier = Modifier.size(18.dp),
-          )
-        }
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = stringResource(R.string.quick_preview_title),
-            style = MaterialTheme.typography.titleSmall,
-            color = TextWhite,
-            fontWeight = FontWeight.SemiBold,
-          )
-          Text(
-            text = stringResource(R.string.quick_preview_empty_hint),
-            style = MaterialTheme.typography.labelSmall,
-            color = TextSecondary,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-          )
+          Box(
+            modifier = Modifier
+              .size(44.dp, 32.dp)
+              .clip(RoundedCornerShape(8.dp))
+              .background(ElectricBlueContainer),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Movie,
+              contentDescription = null,
+              tint = GoldenAmber,
+              modifier = Modifier.size(18.dp),
+            )
+          }
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = stringResource(R.string.quick_preview_title),
+              style = MaterialTheme.typography.titleSmall,
+              color = TextWhite,
+              fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+              text = stringResource(R.string.quick_preview_empty_hint),
+              style = MaterialTheme.typography.labelSmall,
+              color = TextSecondary,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
         }
       }
     }
@@ -364,6 +389,12 @@ fun QuickReorderVideoPreviewCard(
     }
   }
 
+  LaunchedEffect(isCollapsed) {
+    if (isCollapsed) {
+      exoPlayer.pause()
+    }
+  }
+
   // Stop previous video and switch cleanly whenever selected video changes or user retries
   LaunchedEffect(selectedVideo.uriString, activeFolderTreeUriString, retryNonce) {
     exoPlayer.stop()
@@ -394,7 +425,7 @@ fun QuickReorderVideoPreviewCard(
         exoPlayer.setMediaItem(MediaItem.fromUri(check.playableUri))
         exoPlayer.setPlaybackSpeed(currentSpeed)
         exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+        exoPlayer.playWhenReady = !isCollapsed
       }
     }
   }
@@ -454,6 +485,23 @@ fun QuickReorderVideoPreviewCard(
           modifier = Modifier.weight(1f),
         )
 
+        if (onToggleCollapsed != null) {
+          IconButton(
+            onClick = onToggleCollapsed,
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .size(36.dp)
+              .testTag(if (isCollapsed) "quick_preview_show_button" else "quick_preview_hide_button"),
+          ) {
+            Icon(
+              imageVector = if (isCollapsed) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess,
+              contentDescription = if (isCollapsed) "Tampilkan pratinjau" else "Sembunyikan pratinjau",
+              tint = GoldenAmber,
+              modifier = Modifier.size(20.dp),
+            )
+          }
+        }
+
         IconButton(
           onClick = {
             exoPlayer.pause()
@@ -492,11 +540,38 @@ fun QuickReorderVideoPreviewCard(
         }
       }
 
+      if (isCollapsed) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(NavySurface)
+            .clickable { onToggleCollapsed?.invoke() }
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag("quick_preview_collapsed_bar"),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text(
+            text = "Pratinjau disembunyikan • ketuk untuk menampilkan kembali",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary,
+            modifier = Modifier.weight(1f),
+          )
+          Text(
+            text = "Tampilkan",
+            style = MaterialTheme.typography.labelSmall,
+            color = GoldenAmber,
+            fontWeight = FontWeight.Bold,
+          )
+        }
+      } else {
+
       // 16:9 Viewport matching portrait width proportionally (uncropped, un-stretched)
       Box(
         modifier = Modifier
           .fillMaxWidth()
-          .widthIn(max = 520.dp)
+          .widthIn(max = 380.dp)
           .align(Alignment.CenterHorizontally)
           .aspectRatio(16f / 9f)
           .clip(RoundedCornerShape(12.dp))
@@ -725,6 +800,7 @@ fun QuickReorderVideoPreviewCard(
             }
           }
         }
+      }
       }
     }
   }

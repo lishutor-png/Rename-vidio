@@ -130,9 +130,10 @@ fun ReorderScreen(
   onGoToVideosTab: () -> Unit,
   onDismissBanner: () -> Unit,
   modifier: Modifier = Modifier,
+  onSetPreviewVideo: ((VideoItem?) -> Unit)? = null,
 ) {
   var showPreserveModePrompt by remember { mutableStateOf(false) }
-  var previewVideoKey by remember { mutableStateOf<String?>(null) }
+  var localPreviewVideoKey by remember { mutableStateOf<String?>(null) }
   var showOptionsWhilePreviewing by remember { mutableStateOf(false) }
   val listState = rememberLazyListState()
   var draggingKey by remember { mutableStateOf<String?>(null) }
@@ -142,9 +143,14 @@ fun ReorderScreen(
   val currentSelectedTag = remember(uiState.allTags, uiState.reorderSelectedTagId) {
     uiState.allTags.firstOrNull { it.id == uiState.reorderSelectedTagId }
   }
-  val selectedPreviewVideo = remember(uiState.reorderVideos, previewVideoKey) {
-    val activeKey = previewVideoKey ?: return@remember null
-    uiState.reorderVideos.firstOrNull { (it.internalVideoId ?: it.uriString) == activeKey }
+  val activePreviewKey = if (onSetPreviewVideo != null) {
+    uiState.reorderPreviewVideoKey
+  } else {
+    localPreviewVideoKey
+  }
+  val selectedPreviewVideo = remember(uiState.reorderVideos, activePreviewKey) {
+    val activeKey = activePreviewKey ?: return@remember null
+    uiState.reorderVideos.firstOrNull { reorderItemPreviewKey(it) == activeKey }
   }
 
   // Gentle auto-scroll when user drags near top/bottom edges of the LazyColumn
@@ -276,7 +282,11 @@ fun ReorderScreen(
           selectedVideo = selectedPreviewVideo,
           activeFolderTreeUriString = uiState.folderInfo.treeUriString,
           onClearPreview = {
-            previewVideoKey = null
+            if (onSetPreviewVideo != null) {
+              onSetPreviewVideo(null)
+            } else {
+              localPreviewVideoKey = null
+            }
             showOptionsWhilePreviewing = false
           },
           onOpenFullscreen = onPlayVideo,
@@ -573,7 +583,8 @@ fun ReorderScreen(
                   Modifier.animateItem()
                 }
 
-                val isPreviewing = previewVideoKey == itemKey
+                val previewKey = reorderItemPreviewKey(video)
+                val isPreviewing = activePreviewKey == previewKey
                 ReorderVideoRow(
                   video = video,
                   positionNumber = index + 1,
@@ -582,7 +593,13 @@ fun ReorderScreen(
                   isPreviewing = isPreviewing,
                   targetNamePreview = targetNamePreview,
                   thumbnailLoader = thumbnailLoader,
-                  onPreviewClick = { previewVideoKey = itemKey },
+                  onPreviewClick = {
+                    if (onSetPreviewVideo != null) {
+                      onSetPreviewVideo(video)
+                    } else {
+                      localPreviewVideoKey = previewKey
+                    }
+                  },
                   onMoveUp = { onMoveItem(index, index - 1) },
                   onMoveDown = { onMoveItem(index, index + 1) },
                   onDragStart = {
@@ -1107,3 +1124,9 @@ private fun ReorderEmptyStateCard(
     }
   }
 }
+
+private fun reorderItemPreviewKey(video: VideoItem): String {
+  return video.internalVideoId?.takeIf(String::isNotBlank)
+    ?: video.documentId.ifBlank { video.uriString }
+}
+

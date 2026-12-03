@@ -6,6 +6,10 @@ import com.example.data.local.TagEntity
 import com.example.data.local.VideoTagAssignmentEntity
 import com.example.model.RenameHistoryItem
 import com.example.model.RenameHistoryStatus
+import com.example.model.TagBackupDuplicatePolicy
+import com.example.model.TagBackupEntry
+import com.example.model.TagImportPreview
+import com.example.model.TagImportResult
 import com.example.model.TagItem
 import com.example.model.VideoItem
 import com.example.model.VideoTagAssignment
@@ -47,6 +51,11 @@ interface TagStore {
     tagId: String,
     orderedInternalIds: List<String>,
   )
+  suspend fun removeDeletedVideoMetadata(
+    treeUriString: String,
+    videoUriString: String,
+    affectedTagId: String?,
+  ) {}
   suspend fun recordRenameHistory(
     oldName: String,
     newName: String,
@@ -59,6 +68,31 @@ interface TagStore {
     tagName: String,
     status: RenameHistoryStatus,
     errorMessage: String? = null,
+  )
+  suspend fun getAllTagsSnapshot(): List<TagItem> = emptyList()
+  suspend fun previewTagImport(
+    fileName: String,
+    schemaVersion: Int,
+    exportedAtMs: Long?,
+    entries: List<TagBackupEntry>,
+  ): TagImportPreview = TagImportPreview(
+    fileName = fileName,
+    schemaVersion = schemaVersion,
+    exportedAtMs = exportedAtMs,
+    entries = entries,
+    newTagCount = entries.size,
+    duplicateNameCount = 0,
+    idCollisionCount = 0,
+    duplicateNamesSample = emptyList(),
+  )
+  suspend fun executeTagImport(
+    entries: List<TagBackupEntry>,
+    policy: TagBackupDuplicatePolicy,
+  ): TagImportResult = TagImportResult(
+    importedNewCount = 0,
+    updatedExistingCount = 0,
+    skippedDuplicateCount = 0,
+    regeneratedIdCount = 0,
   )
 }
 
@@ -274,6 +308,17 @@ class RoomTagRepository(
     )
   }
 
+  override suspend fun removeDeletedVideoMetadata(
+    treeUriString: String,
+    videoUriString: String,
+    affectedTagId: String?,
+  ) {
+    tagDao.deleteAssignmentByUri(videoUriString)
+    if (!affectedTagId.isNullOrBlank()) {
+      tagDao.compactManualOrderForTag(treeUriString, affectedTagId)
+    }
+  }
+
   override suspend fun recordRenameHistory(
     oldName: String,
     newName: String,
@@ -323,6 +368,76 @@ class RoomTagRepository(
       timestampMs = timestampMs,
       status = parsedStatus,
       errorMessage = errorMessage,
+    )
+  }
+
+  override suspend fun getAllTagsSnapshot(): List<TagItem> {
+    return tagDao.getAllTagsOnce().map { entity ->
+      TagItem(
+        id = entity.id,
+        name = entity.name,
+        createdAtMs = entity.createdAtMs,
+        updatedAtMs = entity.updatedAtMs,
+      )
+    }
+  }
+
+  override suspend fun previewTagImport(
+    fileName: String,
+    schemaVersion: Int,
+    exportedAtMs: Long?,
+    entries: List<TagBackupEntry>,
+  ): TagImportPreview {
+    val existing = tagDao.getAllTagsOnce()
+    val byNormalizedName = existing.associateBy { it.normalizedName }
+    val byId = existing.associateBy { it.id }
+
+    var newCount = 0
+    var duplicateCount = 0
+    var idCollisionCount = 0
+    val duplicateNames = ArrayList<String>()
+
+    for (entry in entries) {
+      val nameMatch = byNormalizedName[entry.normalizedName]
+      if (nameMatch != null) {
+        duplicateCount++
+        if (duplicateNames.size < 6) {
+          duplicateNames.add(entry.name)
+        }
+      } else {
+        newCount++
+        if (entry.id.isNotBlank() && byId.containsKey(entry.id)) {
+          idCollisionCount++
+        }
+      }
+    }
+
+    return TagImportPreview(
+      fileName = fileName,
+      schemaVersion = schemaVersion,
+      exportedAtMs = exportedAtMs,
+      entries = entries,
+      newTagCount = newCount,
+      duplicateNameCount = duplicateCount,
+      idCollisionCount = idCollisionCount,
+      duplicateNamesSample = duplicateNames,
+    )
+  }
+
+  override suspend fun executeTagImport(
+    entries: List<TagBackupEntry>,
+    policy: TagBackupDuplicatePolicy,
+  ): TagImportResult {
+    val counts = tagDao.importTagsAtomic(
+      entries = entries,
+      updateExisting = policy == TagBackupDuplicatePolicy.UPDATE_EXISTING,
+      nowMs = clock(),
+    )
+    return TagImportResult(
+      importedNewCount = counts.importedNewCount,
+      updatedExistingCount = counts.updatedExistingCount,
+      skippedDuplicateCount = counts.skippedDuplicateCount,
+      regeneratedIdCount = counts.regeneratedIdCount,
     )
   }
 }

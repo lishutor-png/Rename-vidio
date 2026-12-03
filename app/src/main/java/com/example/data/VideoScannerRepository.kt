@@ -60,6 +60,14 @@ sealed interface SafDocumentCheckResult {
   ) : SafDocumentCheckResult
 }
 
+sealed interface SafDeleteResult {
+  data object Success : SafDeleteResult
+  data class Failed(
+    val reason: SafRenameFailureReason,
+    val message: String,
+  ) : SafDeleteResult
+}
+
 interface VideoScanner {
   fun hasPersistedReadPermission(treeUri: Uri): Boolean
   fun hasPersistedWritePermission(treeUri: Uri): Boolean
@@ -75,6 +83,13 @@ interface VideoScanner {
     video: VideoItem,
     targetDisplayName: String,
   ): SafRenameResult
+  suspend fun deleteVideoDocument(
+    treeUri: Uri,
+    video: VideoItem,
+  ): SafDeleteResult = SafDeleteResult.Failed(
+    reason = SafRenameFailureReason.UNSUPPORTED_BY_PROVIDER,
+    message = "Penghapusan SAF belum diaktifkan pada scanner ini.",
+  )
   fun clearDurationCache()
 }
 
@@ -538,6 +553,120 @@ class SafVideoScannerRepository(
       actualNewName = finalName,
       actualLastModifiedMs = verifiedLastMod,
     )
+  }
+
+  override suspend fun deleteVideoDocument(
+    treeUri: Uri,
+    video: VideoItem,
+  ): SafDeleteResult = withContext(Dispatchers.IO) {
+    if (!hasPersistedWritePermission(treeUri)) {
+      return@withContext SafDeleteResult.Failed(
+        reason = SafRenameFailureReason.WRITE_PERMISSION_DENIED,
+        message = "Izin tulis SAF untuk folder tidak tersedia. Pilih ulang folder agar file dapat dihapus.",
+      )
+    }
+
+    val resolver = context.contentResolver
+    val sourceUri = Uri.parse(video.uriString)
+    var currentDisplayName: String? = null
+    var supportsDeleteFlag: Boolean? = null
+
+    val queryError = runCatching {
+      resolver.query(
+        sourceUri,
+        arrayOf(
+          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+          DocumentsContract.Document.COLUMN_FLAGS,
+        ),
+        null,
+        null,
+        null,
+      )?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+          val flagsCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
+          currentDisplayName = if (nameCol >= 0) cursor.getString(nameCol) else null
+          if (flagsCol >= 0 && !cursor.isNull(flagsCol)) {
+            val flags = cursor.getInt(flagsCol)
+            supportsDeleteFlag = (flags and DocumentsContract.Document.FLAG_SUPPORTS_DELETE) != 0
+          }
+        }
+      }
+    }.exceptionOrNull()
+
+    if (queryError is SecurityException) {
+      return@withContext SafDeleteResult.Failed(
+        reason = SafRenameFailureReason.WRITE_PERMISSION_DENIED,
+        message = "Akses ditolak saat memeriksa file \"${video.name}\".",
+      )
+    }
+
+    if (currentDisplayName == null) {
+      return@withContext SafDeleteResult.Failed(
+        reason = SafRenameFailureReason.SOURCE_MISSING,
+        message = "File \"${video.name}\" tidak ditemukan lagi di penyimpanan.",
+      )
+    }
+
+    if (supportsDeleteFlag == false) {
+      return@withContext SafDeleteResult.Failed(
+        reason = SafRenameFailureReason.UNSUPPORTED_BY_PROVIDER,
+        message = "Penyedia penyimpanan tidak mengizinkan penghapusan langsung SAF untuk \"${video.name}\".",
+      )
+    }
+
+    val deleted = try {
+      DocumentsContract.deleteDocument(resolver, sourceUri)
+    } catch (_: SecurityException) {
+      return@withContext SafDeleteResult.Failed(
+        reason = SafRenameFailureReason.WRITE_PERMISSION_DENIED,
+        message = "Izin hapus ditolak oleh penyedia penyimpanan untuk \"${video.name}\".",
+      )
+    } catch (_: UnsupportedOperationException) {
+      return@withContext SafDeleteResult.Failed(
+        reason = SafRenameFailureReason.UNSUPPORTED_BY_PROVIDER,
+        message = "Penyedia penyimpanan tidak mendukung operasi hapus SAF untuk \"${video.name}\".",
+      )
+    } catch (_: FileNotFoundException) {
+      return@withContext SafDeleteResult.Failed(
+        reason = SafRenameFailureReason.SOURCE_MISSING,
+        message = "File \"${video.name}\" sudah tidak ditemukan saat proses hapus.",
+      )
+    } catch (e: Exception) {
+      return@withContext SafDeleteResult.Failed(
+        reason = SafRenameFailureReason.PROVIDER_ERROR,
+        message = e.localizedMessage ?: "Gagal menghapus \"${video.name}\" melalui SAF.",
+      )
+    }
+
+    if (!deleted) {
+      return@withContext SafDeleteResult.Failed(
+        reason = SafRenameFailureReason.PROVIDER_ERROR,
+        message = "Penyedia penyimpanan gagal menghapus file \"${video.name}\" (mengembalikan false).",
+      )
+    }
+
+    // Verify physical absence in SAF before returning success
+    val stillExists = runCatching {
+      resolver.query(
+        sourceUri,
+        arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+        null,
+        null,
+        null,
+      )?.use { cursor -> cursor.moveToFirst() } ?: false
+    }.getOrDefault(false)
+
+    if (stillExists) {
+      return@withContext SafDeleteResult.Failed(
+        reason = SafRenameFailureReason.PROVIDER_ERROR,
+        message = "File \"${video.name}\" masih terdeteksi di penyimpanan setelah perintah hapus.",
+      )
+    }
+
+    val durationKey = buildDurationCacheKey(video.uriString, video.sizeBytes, video.lastModifiedMs)
+    durationPrefs.edit().remove(durationKey).apply()
+    SafDeleteResult.Success
   }
 
   private fun querySiblingDocuments(treeUri: Uri, parentDocumentId: String): List<Pair<String, String>> {

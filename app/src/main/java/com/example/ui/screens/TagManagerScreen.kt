@@ -25,10 +25,12 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,11 +60,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.TagMutationResult
+import com.example.model.TagBackupDuplicatePolicy
 import com.example.model.TagItem
 import com.example.model.VideoTagAssignment
 import com.example.ui.MainUiState
 import com.example.ui.components.CreateOrEditTagDialog
 import com.example.ui.components.DeleteTagConfirmationDialog
+import com.example.ui.components.TagBackupHostDialogs
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.ElectricBlueContainer
@@ -93,6 +97,11 @@ fun TagManagerScreen(
   onUseTagOnVideos: (TagItem) -> Unit,
   onDismissBanner: () -> Unit,
   modifier: Modifier = Modifier,
+  onExportTagsClick: () -> Unit = {},
+  onImportTagsClick: () -> Unit = {},
+  onSelectTagImportPolicy: (TagBackupDuplicatePolicy) -> Unit = {},
+  onConfirmTagImport: () -> Unit = {},
+  onDismissTagBackupFlow: () -> Unit = {},
 ) {
   var showCreateDialog by remember { mutableStateOf(false) }
   var editingTag by remember { mutableStateOf<TagItem?>(null) }
@@ -232,6 +241,13 @@ fun TagManagerScreen(
         ),
       )
 
+      // Backup Tag Menu (JSON Export / Import via SAF)
+      TagBackupMenuCard(
+        tagCount = uiState.allTags.size,
+        onExportClick = onExportTagsClick,
+        onImportClick = onImportTagsClick,
+      )
+
       // Missing files inspection warning if any assigned video disappeared from its folder
       if (uiState.inspectedMissingAssignments.isNotEmpty()) {
         MissingMetadataInspectionCard(
@@ -309,6 +325,113 @@ fun TagManagerScreen(
       },
       onDismiss = { deletingTag = null },
     )
+  }
+
+  TagBackupHostDialogs(
+    state = uiState.tagBackupFlowState,
+    onSelectPolicy = onSelectTagImportPolicy,
+    onConfirmImport = onConfirmTagImport,
+    onDismiss = onDismissTagBackupFlow,
+  )
+}
+
+@Composable
+private fun TagBackupMenuCard(
+  tagCount: Int,
+  onExportClick: () -> Unit,
+  onImportClick: () -> Unit,
+) {
+  Surface(
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("tag_backup_menu_card"),
+    shape = RoundedCornerShape(16.dp),
+    color = NavyCard,
+    border = BorderStroke(1.dp, NavyBorder),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(12.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = stringResource(R.string.tag_backup_title),
+            style = MaterialTheme.typography.titleSmall,
+            color = TextWhite,
+            fontWeight = FontWeight.Bold,
+          )
+          Text(
+            text = "Ekspor atau impor daftar tag saja (tidak mencadangkan video atau riwayat rename).",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary,
+          )
+        }
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        OutlinedButton(
+          onClick = onExportClick,
+          enabled = tagCount > 0,
+          modifier = Modifier
+            .weight(1f)
+            .height(48.dp)
+            .testTag("export_tags_button"),
+          shape = RoundedCornerShape(12.dp),
+          border = BorderStroke(
+            1.dp,
+            if (tagCount > 0) ElectricBlueBright.copy(alpha = 0.65f) else NavyBorder,
+          ),
+          contentPadding = PaddingValues(horizontal = 10.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.Upload,
+            contentDescription = null,
+            tint = if (tagCount > 0) ElectricBlueBright else TextSecondary,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = stringResource(R.string.action_export_tags),
+            style = MaterialTheme.typography.labelLarge,
+            color = if (tagCount > 0) ElectricBlueBright else TextSecondary,
+          )
+        }
+
+        OutlinedButton(
+          onClick = onImportClick,
+          modifier = Modifier
+            .weight(1f)
+            .height(48.dp)
+            .testTag("import_tags_button"),
+          shape = RoundedCornerShape(12.dp),
+          border = BorderStroke(1.dp, GoldenAmber.copy(alpha = 0.65f)),
+          contentPadding = PaddingValues(horizontal = 10.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.Download,
+            contentDescription = null,
+            tint = GoldenAmber,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = stringResource(R.string.action_import_tags),
+            style = MaterialTheme.typography.labelLarge,
+            color = GoldenAmber,
+          )
+        }
+      }
+    }
   }
 }
 

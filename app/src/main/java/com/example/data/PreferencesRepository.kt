@@ -22,7 +22,7 @@ private val Context.lishPreferencesDataStore: DataStore<Preferences> by preferen
 
 data class AppPreferences(
   val lastFolder: FolderInfo? = null,
-  val viewMode: ViewMode = ViewMode.GRID,
+  val viewMode: ViewMode = ViewMode.LIST,
   val sortConfig: SortConfig = SortConfig(SortField.NAME, SortDirection.ASCENDING),
   val processedUris: Set<String> = emptySet(),
   val numberingMode: NumberingMode = NumberingMode.PRESERVE_NUMBER,
@@ -37,6 +37,7 @@ interface PreferencesStore {
   suspend fun saveNumberingMode(numberingMode: NumberingMode)
   suspend fun toggleProcessedUri(uriString: String)
   suspend fun migrateProcessedUri(oldUriString: String, newUriString: String, markNewProcessed: Boolean = true)
+  suspend fun removeProcessedUris(uriStrings: Set<String>) {}
   suspend fun clearProcessedUris()
 }
 
@@ -66,7 +67,7 @@ class DataStorePreferencesRepository(
 
       val viewMode = prefs[Keys.VIEW_MODE]?.let { raw ->
         runCatching { ViewMode.valueOf(raw) }.getOrNull()
-      } ?: ViewMode.GRID
+      } ?: ViewMode.LIST
 
       val sortField = prefs[Keys.SORT_FIELD]?.let { raw ->
         runCatching { SortField.valueOf(raw) }.getOrNull()
@@ -147,6 +148,14 @@ class DataStorePreferencesRepository(
         current.add(newUriString)
       }
       prefs[Keys.PROCESSED_URIS] = current
+    }
+  }
+
+  override suspend fun removeProcessedUris(uriStrings: Set<String>) {
+    if (uriStrings.isEmpty()) return
+    context.lishPreferencesDataStore.edit { prefs ->
+      val current = prefs[Keys.PROCESSED_URIS] ?: emptySet()
+      prefs[Keys.PROCESSED_URIS] = current - uriStrings
     }
   }
 

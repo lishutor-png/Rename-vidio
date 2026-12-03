@@ -1,6 +1,9 @@
 package com.example.data
 
+import com.example.model.BulkRenameConfig
+import com.example.model.NumberingStyle
 import com.example.model.RenamePreviewItem
+import com.example.model.RenameSeparator
 import com.example.model.SequentialRenumberPreviewItem
 import com.example.model.VideoItem
 import java.util.Locale
@@ -25,13 +28,131 @@ object RenameNumberingEngine {
     return fileName.substring(dotIndex)
   }
 
-  fun formatSequenceNumber(number: Int): String {
+  fun formatSequenceNumber(number: Int, digitWidth: Int = 3): String {
     require(number >= 1) { "Nomor urut harus >= 1" }
-    return if (number < 1000) {
-      String.format(Locale.US, "%03d", number)
-    } else {
-      number.toString()
+    val width = digitWidth.coerceIn(1, 6)
+    val pattern = "%0${width}d"
+    return String.format(Locale.US, pattern, number)
+  }
+
+  fun validateBaseName(rawBaseName: String): String? {
+    val cleaned = TagValidator.normalizeInput(rawBaseName)
+    if (cleaned.isEmpty()) {
+      return "Nama file tidak boleh kosong."
     }
+    if (cleaned.length > 80) {
+      return "Nama file maksimal 80 karakter."
+    }
+    if (cleaned == "." || cleaned == "..") {
+      return "Nama file tidak valid."
+    }
+    if (isTemporaryRenumberName(cleaned)) {
+      return "Nama file tidak boleh menggunakan awalan sistem ($TEMP_RENUMBER_PREFIX)."
+    }
+    val illegalChars = setOf('/', '\\', ':', '*', '?', '"', '<', '>', '|')
+    if (cleaned.any { it in illegalChars || it.code < 32 || it == '\u007F' }) {
+      return "Karakter / \\ : * ? \" < > | tidak diizinkan dalam nama file."
+    }
+    return null
+  }
+
+  data class EpisodeInspectionResult(
+    val detectedNumber: Int?,
+    val isAmbiguous: Boolean = false,
+    val candidateNumbers: List<Int> = emptyList(),
+    val note: String? = null,
+  )
+
+  /**
+   * Smart episode / sequence extractor for existing video filenames.
+   * Ignores common video resolutions (e.g., 1080p, 720p, 2160p, 4K) and codec markers (x264, h265).
+   * Flags ambiguous filenames (multiple distinct numeric candidates or year-like numbers) for manual check.
+   */
+  fun inspectEpisodeNumber(fileName: String): EpisodeInspectionResult {
+    if (isTemporaryRenumberName(fileName)) {
+      return EpisodeInspectionResult(null, isAmbiguous = false, note = "Nama file sementara")
+    }
+    val baseName = fileName.substringBeforeLast('.', fileName).trim()
+    if (baseName.isEmpty()) {
+      return EpisodeInspectionResult(null, isAmbiguous = false, note = "Nama file kosong")
+    }
+
+    // Strip common codec/resolution tokens so they aren't mistaken for episode numbers
+    val cleaned = baseName
+      .replace(Regex("(?i)\\b(?:2160|1440|1080|720|480|360)[pi]\\b"), " ")
+      .replace(Regex("(?i)\\b(?:4k|8k|x264|x265|h\\.?264|h\\.?265|av1|aac|mp3|60fps|30fps)\\b"), " ")
+
+    // 1) Explicit episode markers take highest priority
+    val explicitRegex = Regex("(?i)(?:episode|eps?|ep|part|bagian|bab|sesi|s\\d+e)[\\s._-]*0*(\\d{1,5})\\b")
+    val explicitNums = explicitRegex.findAll(cleaned)
+      .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { n -> n >= 1 } }
+      .distinct()
+      .toList()
+    if (explicitNums.size == 1) {
+      return EpisodeInspectionResult(detectedNumber = explicitNums.first(), isAmbiguous = false)
+    }
+    if (explicitNums.size > 1) {
+      return EpisodeInspectionResult(
+        detectedNumber = explicitNums.last(),
+        isAmbiguous = true,
+        candidateNumbers = explicitNums,
+        note = "Beberapa kandidat episode (${explicitNums.joinToString(", ")}) — periksa manual",
+      )
+    }
+
+    // 2) Scan standalone numeric groups
+    val allTokenMatches = Regex("(?<![0-9])0*(\\d{1,8})(?![0-9])")
+      .findAll(cleaned)
+      .mapNotNull { match ->
+        val raw = match.groupValues.getOrNull(1).orEmpty()
+        val parsed = raw.toIntOrNull()?.takeIf { it >= 1 } ?: return@mapNotNull null
+        // Skip 8-digit compact timestamps like 20240512 unless nothing else exists
+        raw to parsed
+      }
+      .toList()
+
+    val compactCandidates = allTokenMatches
+      .filter { (raw, parsed) -> raw.length <= 5 && parsed in 1..99999 }
+      .map { it.second }
+      .distinct()
+
+    if (compactCandidates.isEmpty()) {
+      return EpisodeInspectionResult(
+        detectedNumber = null,
+        isAmbiguous = false,
+        note = "Nomor episode tidak dikenali — isi manual",
+      )
+    }
+
+    if (compactCandidates.size > 1) {
+      val preferred = Regex("[_-\\s]0*(\\d{1,5})$").find(cleaned)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?: compactCandidates.last()
+      return EpisodeInspectionResult(
+        detectedNumber = preferred,
+        isAmbiguous = true,
+        candidateNumbers = compactCandidates,
+        note = "Angka ganda (${compactCandidates.joinToString(", ")}) — mohon periksa",
+      )
+    }
+
+    val single = compactCandidates.first()
+    val rawSingleToken = allTokenMatches.first { it.second == single }.first
+    if (rawSingleToken.length == 4 && single in 1900..2099 &&
+      !Regex("(?i)(?:vid|video|clip)[\\s._-]*$rawSingleToken").containsMatchIn(cleaned)
+    ) {
+      return EpisodeInspectionResult(
+        detectedNumber = single,
+        isAmbiguous = true,
+        candidateNumbers = listOf(single),
+        note = "Angka 4 digit ($single) mirip tahun — mohon pastikan nomor episode",
+      )
+    }
+
+    return EpisodeInspectionResult(detectedNumber = single, isAmbiguous = false)
+  }
+
+  fun extractEpisodeNumber(fileName: String): Int? {
+    return inspectEpisodeNumber(fileName).detectedNumber
   }
 
   fun extractUsedNumberForTag(fileName: String, tagName: String): Int? {
@@ -39,7 +160,7 @@ object RenameNumberingEngine {
     val cleanTag = tagName.trim()
     if (cleanTag.isEmpty()) return null
     val pattern = Regex(
-      pattern = "^${Regex.escape(cleanTag)}_(\\d+)(?:\\.[^.]+)?$",
+      pattern = "^${Regex.escape(cleanTag)}[\\s_-]+(\\d+)(?:\\.[^.]+)?$",
       option = RegexOption.IGNORE_CASE,
     )
     val match = pattern.matchEntire(fileName.trim()) ?: return null
@@ -47,10 +168,16 @@ object RenameNumberingEngine {
     return parsed.takeIf { it >= 1 }
   }
 
-  fun buildTargetFileName(tagName: String, sequenceNumber: Int, originalFileName: String): String {
-    val cleanTag = tagName.trim()
+  fun buildTargetFileName(
+    tagName: String,
+    sequenceNumber: Int,
+    originalFileName: String,
+    separator: RenameSeparator = RenameSeparator.UNDERSCORE,
+    digitWidth: Int = 3,
+  ): String {
+    val cleanTag = TagValidator.normalizeInput(tagName)
     val extWithDot = extractOriginalExtensionWithDot(originalFileName)
-    return "${cleanTag}_${formatSequenceNumber(sequenceNumber)}$extWithDot"
+    return "$cleanTag${separator.symbol}${formatSequenceNumber(sequenceNumber, digitWidth)}$extWithDot"
   }
 
   fun hasNameConflict(
@@ -207,6 +334,162 @@ object RenameNumberingEngine {
           oldName = video.name,
           newName = targetName,
           oldNumber = oldNumber,
+          newNumber = targetNumber,
+          hasChange = hasChange,
+          tempName = tempName,
+        )
+      )
+    }
+
+    return SequentialRenumberPlanResult(
+      items = items,
+      changedCount = changedCount,
+      conflicts = conflicts,
+    )
+  }
+
+  fun buildFlexibleBulkRenamePlan(
+    config: BulkRenameConfig,
+    siblingDocsByParent: Map<String, List<Pair<String, String>>> = emptyMap(),
+    batchToken: String = "bulk",
+  ): SequentialRenumberPlanResult {
+    val videos = config.targetVideos
+    if (videos.isEmpty()) {
+      return SequentialRenumberPlanResult(emptyList(), 0, listOf("Tidak ada video yang dipilih."))
+    }
+
+    val cleanPrefix = TagValidator.normalizeInput(config.basePrefix)
+    val prefixError = validateBaseName(cleanPrefix)
+    if (prefixError != null) {
+      return SequentialRenumberPlanResult(emptyList(), 0, listOf(prefixError))
+    }
+
+    val startNum = config.startNumber.coerceAtLeast(1)
+    val digitWidth = config.digitWidth.coerceIn(2, 4)
+
+    val participatingDocIds = videos.mapNotNullTo(HashSet()) { it.documentId.takeIf(String::isNotBlank) }
+    val participatingNamesLower = videos.mapTo(HashSet()) { it.name.lowercase(Locale.ROOT) }
+
+    val conflicts = ArrayList<String>()
+
+    // Pre-collect external sibling numbers for PRESERVE_SAFE_NUMBER so new/unnumbered videos stay safe
+    val usedNumbersExternally = HashSet<Int>()
+    if (config.numberingStyle == NumberingStyle.PRESERVE_SAFE_NUMBER) {
+      siblingDocsByParent.values.flatten().forEach { (docId, siblingName) ->
+        val isParticipating = docId.isNotBlank() && docId in participatingDocIds
+        if (!isParticipating) {
+          extractUsedNumberForTag(siblingName, cleanPrefix)?.let { usedNumbersExternally.add(it) }
+        }
+      }
+      // Also reserve numbers already held by participating videos
+      videos.forEach { video ->
+        (extractUsedNumberForTag(video.name, cleanPrefix) ?: extractEpisodeNumber(video.name))
+          ?.let { usedNumbersExternally.add(it) }
+      }
+    }
+
+    val episodeDraftByUri = config.episodeDrafts.associateBy { it.video.uriString }
+    val reservedTargetNamesByParent = HashMap<String, MutableSet<String>>()
+    val reservedTempLowerByParent = HashMap<String, MutableSet<String>>()
+    val items = ArrayList<SequentialRenumberPreviewItem>(videos.size)
+    var changedCount = 0
+
+    for ((index, video) in videos.withIndex()) {
+      val existingEpisode = extractUsedNumberForTag(video.name, cleanPrefix)
+        ?: extractEpisodeNumber(video.name)
+
+      val targetNumber: Int = when (config.numberingStyle) {
+        NumberingStyle.SEQUENTIAL_FROM_START -> startNum + index
+        NumberingStyle.KEEP_ORIGINAL_EPISODE -> {
+          val draft = episodeDraftByUri[video.uriString]
+          val manualParsed = draft?.manualNumberInput?.trim()?.toIntOrNull()
+          val resolved = manualParsed ?: draft?.detectedEpisodeNumber ?: existingEpisode
+          if (resolved == null || resolved < 1) {
+            conflicts.add(
+              "Nomor episode untuk \"${video.name}\" belum teridentifikasi atau tidak valid (harus >= 1)."
+            )
+            0
+          } else {
+            resolved
+          }
+        }
+        NumberingStyle.PRESERVE_SAFE_NUMBER -> {
+          if (existingEpisode != null && existingEpisode >= 1) {
+            existingEpisode
+          } else {
+            var candidate = startNum
+            while (candidate in usedNumbersExternally) {
+              candidate++
+            }
+            usedNumbersExternally.add(candidate)
+            candidate
+          }
+        }
+      }
+
+      if (targetNumber < 1) continue
+
+      val extWithDot = extractOriginalExtensionWithDot(video.name)
+      val targetName = buildTargetFileName(
+        tagName = cleanPrefix,
+        sequenceNumber = targetNumber,
+        originalFileName = video.name,
+        separator = config.separator,
+        digitWidth = digitWidth,
+      )
+      val hasChange = targetName != video.name
+
+      val parentKey = video.parentDocumentId
+      val targetLower = targetName.lowercase(Locale.ROOT)
+      val batchSeenInParent = reservedTargetNamesByParent.getOrPut(parentKey) { HashSet() }
+      if (!batchSeenInParent.add(targetLower)) {
+        conflicts.add(
+          "Terdapat nomor/nama target ganda dalam batch: \"$targetName\". Pastikan setiap video memiliki nomor berbeda."
+        )
+      }
+
+      val liveSiblings = siblingDocsByParent[parentKey].orEmpty()
+      if (hasChange) {
+        changedCount++
+        val externalConflict = liveSiblings.firstOrNull { (siblingDocId, siblingName) ->
+          val isParticipating = if (siblingDocId.isNotBlank() && participatingDocIds.isNotEmpty()) {
+            siblingDocId in participatingDocIds
+          } else {
+            siblingName.lowercase(Locale.ROOT) in participatingNamesLower
+          }
+          !isParticipating && siblingName.equals(targetName, ignoreCase = true)
+        }
+        if (externalConflict != null) {
+          conflicts.add(
+            "Konflik nama: \"$targetName\" sudah digunakan oleh file lain di folder (${externalConflict.second})."
+          )
+        }
+      }
+
+      val usedInParentLower = reservedTempLowerByParent.getOrPut(parentKey) {
+        liveSiblings.mapTo(HashSet()) { it.second.lowercase(Locale.ROOT) }.apply {
+          addAll(participatingNamesLower)
+        }
+      }
+      var attempt = 0
+      var tempName: String
+      while (true) {
+        val suffix = if (attempt == 0) "" else "_$attempt"
+        tempName = "${TEMP_RENUMBER_PREFIX}${batchToken}_${formatSequenceNumber(index + 1)}$suffix$extWithDot"
+        val lower = tempName.lowercase(Locale.ROOT)
+        if (lower !in usedInParentLower && !lower.equals(targetName, ignoreCase = true)) {
+          usedInParentLower.add(lower)
+          break
+        }
+        attempt++
+      }
+
+      items.add(
+        SequentialRenumberPreviewItem(
+          video = video,
+          oldName = video.name,
+          newName = targetName,
+          oldNumber = existingEpisode,
           newNumber = targetNumber,
           hasChange = hasChange,
           tempName = tempName,

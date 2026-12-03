@@ -110,6 +110,22 @@ fun LishNameVidioApp(
     }
   }
 
+  val exportTagsLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/json")
+  ) { docUri ->
+    if (docUri != null) {
+      viewModel.exportTagsToSafUri(docUri)
+    }
+  }
+
+  val importTagsLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument()
+  ) { docUri ->
+    if (docUri != null) {
+      viewModel.inspectImportTagsSafUri(docUri)
+    }
+  }
+
   val navigateTopLevel: (String) -> Unit = { destination ->
     navController.navigate(destination) {
       popUpTo(navController.graph.findStartDestination().id) {
@@ -203,6 +219,27 @@ fun LishNameVidioApp(
                 onClearCache = viewModel::clearThumbnailAndDurationCache,
                 onResetLocalStatus = viewModel::resetLocalProcessedStatuses,
                 onDismissBanner = viewModel::dismissBanner,
+                onPreviewVideo = viewModel::setHomePreviewVideo,
+                onClearHomePreview = { viewModel.setHomePreviewVideo(null) },
+                onSelectGroupFilter = viewModel::setGroupFilter,
+                onSelectAllInGroup = viewModel::selectAllVideosInGroup,
+                onOpenIndividualRename = viewModel::openIndividualRename,
+                onExecuteIndividualRename = viewModel::executeIndividualRename,
+                onDismissIndividualRename = viewModel::dismissIndividualRename,
+                onOpenBulkRenameSelection = viewModel::openBulkRenameForVideos,
+                onOpenBulkRenameForGroup = viewModel::openBulkRenameForGroup,
+                onSelectBulkRenameSourceTag = viewModel::selectBulkRenameSourceTag,
+                onUpdateBulkRenameConfig = viewModel::updateBulkRenameConfig,
+                onPrepareBulkRenamePreview = viewModel::prepareBulkRenamePreview,
+                onBackToBulkRenameConfig = viewModel::backToBulkRenameConfig,
+                onConfirmBulkRename = viewModel::confirmBulkRename,
+                onDismissBulkRenameFlow = viewModel::dismissBulkRenameFlow,
+                onRequestDeleteVideos = viewModel::requestDeleteVideos,
+                onConfirmDeleteVideos = viewModel::confirmDeleteVideos,
+                onDismissDeleteFlow = viewModel::dismissDeleteFlow,
+                onSelectAllFolderVideos = viewModel::selectAllFolderVideos,
+                onBulkRenameCurrentSelection = { viewModel.openBulkRenameForCurrentSelection() },
+                onDeleteCurrentSelection = viewModel::requestDeleteCurrentSelection,
               )
             }
 
@@ -224,6 +261,7 @@ fun LishNameVidioApp(
                 onGoToTagsTab = { navigateTopLevel(ROUTE_TAGS) },
                 onGoToVideosTab = { navigateTopLevel(ROUTE_HOME) },
                 onDismissBanner = viewModel::dismissBanner,
+                onSetPreviewVideo = viewModel::setReorderPreviewVideo,
               )
             }
 
@@ -241,6 +279,15 @@ fun LishNameVidioApp(
                   navigateTopLevel(ROUTE_HOME)
                 },
                 onDismissBanner = viewModel::dismissBanner,
+                onExportTagsClick = {
+                  exportTagsLauncher.launch("lish_name_vidio_tags_backup.json")
+                },
+                onImportTagsClick = {
+                  importTagsLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                },
+                onSelectTagImportPolicy = viewModel::setTagImportDuplicatePolicy,
+                onConfirmTagImport = viewModel::confirmTagImport,
+                onDismissTagBackupFlow = viewModel::dismissTagBackupFlow,
               )
             }
 

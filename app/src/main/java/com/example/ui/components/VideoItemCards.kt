@@ -27,8 +27,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.Button
@@ -44,6 +47,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,6 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.RenameNumberingEngine
 import com.example.data.VideoFormatValidator
 import com.example.data.VideoThumbnailLoader
 import com.example.model.VideoItem
@@ -65,6 +70,8 @@ import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.ElectricBlueContainer
 import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.ErrorContainerDark
+import com.example.ui.theme.ErrorCoral
 import com.example.ui.theme.GoldenAmber
 import com.example.ui.theme.GoldenAmberContainer
 import com.example.ui.theme.NavyBorder
@@ -159,7 +166,7 @@ fun VideoThumbnailBox(
     Surface(
       modifier = Modifier
         .align(Alignment.TopStart)
-        .padding(8.dp),
+        .padding(6.dp),
       shape = RoundedCornerShape(6.dp),
       color = NavyVoid.copy(alpha = 0.82f),
       border = BorderStroke(0.5.dp, ElectricBlue.copy(alpha = 0.45f)),
@@ -168,7 +175,7 @@ fun VideoThumbnailBox(
         text = video.formatLabel,
         style = MaterialTheme.typography.labelSmall,
         color = ElectricBlueBright,
-        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
       )
     }
 
@@ -176,7 +183,7 @@ fun VideoThumbnailBox(
     Surface(
       modifier = Modifier
         .align(Alignment.BottomEnd)
-        .padding(8.dp),
+        .padding(6.dp),
       shape = RoundedCornerShape(6.dp),
       color = NavyVoid.copy(alpha = 0.84f),
     ) {
@@ -184,7 +191,7 @@ fun VideoThumbnailBox(
         text = VideoFormatValidator.formatDuration(video.durationMs),
         style = MaterialTheme.typography.labelSmall,
         color = TextWhite,
-        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
       )
     }
 
@@ -192,7 +199,7 @@ fun VideoThumbnailBox(
       Box(
         modifier = Modifier
           .align(Alignment.Center)
-          .size(40.dp)
+          .size(38.dp)
           .clip(CircleShape)
           .background(ElectricBlue.copy(alpha = 0.88f)),
         contentAlignment = Alignment.Center,
@@ -201,7 +208,7 @@ fun VideoThumbnailBox(
           imageVector = Icons.Filled.PlayArrow,
           contentDescription = stringResource(R.string.action_play),
           tint = TextWhite,
-          modifier = Modifier.size(24.dp),
+          modifier = Modifier.size(22.dp),
         )
       }
     }
@@ -252,16 +259,29 @@ fun VideoGridCard(
   onPlayClick: () -> Unit,
   onToggleLocalStatus: () -> Unit,
   modifier: Modifier = Modifier,
+  isPreviewing: Boolean = false,
+  onRenameClick: () -> Unit = {},
+  onDeleteClick: () -> Unit = {},
 ) {
+  val detectedNumber = remember(video.name) { RenameNumberingEngine.extractEpisodeNumber(video.name) }
+
   Surface(
     modifier = modifier
       .fillMaxWidth()
       .testTag("video_grid_card_${video.documentId}"),
     shape = RoundedCornerShape(18.dp),
-    color = if (isSelected) ElectricBlueContainer.copy(alpha = 0.55f) else NavyCard,
+    color = when {
+      isSelected -> ElectricBlueContainer.copy(alpha = 0.55f)
+      isPreviewing -> ElectricBlueContainer.copy(alpha = 0.35f)
+      else -> NavyCard
+    },
     border = BorderStroke(
-      width = if (isSelected) 1.5.dp else 1.dp,
-      color = if (isSelected) GoldenAmber else NavyBorder,
+      width = if (isSelected || isPreviewing) 1.5.dp else 1.dp,
+      color = when {
+        isSelected -> GoldenAmber
+        isPreviewing -> ElectricBlueBright
+        else -> NavyBorder
+      },
     ),
   ) {
     Column(
@@ -277,6 +297,25 @@ fun VideoGridCard(
             .fillMaxWidth()
             .aspectRatio(16f / 10f),
         )
+
+        if (detectedNumber != null) {
+          Surface(
+            modifier = Modifier
+              .align(Alignment.BottomStart)
+              .padding(6.dp),
+            shape = RoundedCornerShape(6.dp),
+            color = GoldenAmberContainer.copy(alpha = 0.92f),
+            border = BorderStroke(0.5.dp, GoldenAmber.copy(alpha = 0.6f)),
+          ) {
+            Text(
+              text = "#${RenameNumberingEngine.formatSequenceNumber(detectedNumber)}",
+              style = MaterialTheme.typography.labelSmall,
+              color = GoldenAmber,
+              fontWeight = FontWeight.Bold,
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+          }
+        }
 
         Surface(
           modifier = Modifier
@@ -309,7 +348,6 @@ fun VideoGridCard(
         modifier = Modifier.height(40.dp),
       )
 
-      // Assigned Tag Chip or quick "+ Pilih Tag"
       VideoTagBadge(
         video = video,
         onClick = onQuickPickTag,
@@ -332,29 +370,70 @@ fun VideoGridCard(
         )
       }
 
-      Button(
-        onClick = onPlayClick,
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(48.dp)
-          .testTag("play_button_${video.documentId}"),
-        shape = RoundedCornerShape(12.dp),
-        colors = ButtonDefaults.buttonColors(
-          containerColor = ElectricBlue,
-          contentColor = TextWhite,
-        ),
-        contentPadding = PaddingValues(horizontal = 12.dp),
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
       ) {
-        Icon(
-          imageVector = Icons.Filled.PlayArrow,
-          contentDescription = null,
-          modifier = Modifier.size(18.dp),
-        )
-        Spacer(modifier = Modifier.width(6.dp))
-        Text(
-          text = stringResource(R.string.action_play),
-          style = MaterialTheme.typography.labelLarge,
-        )
+        Button(
+          onClick = onPlayClick,
+          modifier = Modifier
+            .weight(1f)
+            .height(48.dp)
+            .testTag("play_button_${video.documentId}"),
+          shape = RoundedCornerShape(12.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = if (isPreviewing) GoldenAmber else ElectricBlue,
+            contentColor = if (isPreviewing) NavyVoid else TextWhite,
+          ),
+          contentPadding = PaddingValues(horizontal = 8.dp),
+        ) {
+          Icon(
+            imageVector = if (isPreviewing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(4.dp))
+          Text(
+            text = stringResource(R.string.action_preview),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+          )
+        }
+
+        IconButton(
+          onClick = onRenameClick,
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .size(48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(NavySurface)
+            .testTag("rename_video_${video.documentId}"),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.DriveFileRenameOutline,
+            contentDescription = "Ubah nama ${video.name}",
+            tint = ElectricBlueBright,
+            modifier = Modifier.size(20.dp),
+          )
+        }
+
+        IconButton(
+          onClick = onDeleteClick,
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .size(48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(ErrorContainerDark.copy(alpha = 0.7f))
+            .testTag("delete_video_${video.documentId}"),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.DeleteOutline,
+            contentDescription = "Hapus ${video.name}",
+            tint = ErrorCoral,
+            modifier = Modifier.size(20.dp),
+          )
+        }
       }
     }
   }
@@ -370,114 +449,235 @@ fun VideoListRow(
   onPlayClick: () -> Unit,
   onToggleLocalStatus: () -> Unit,
   modifier: Modifier = Modifier,
+  isPreviewing: Boolean = false,
+  onRenameClick: () -> Unit = {},
+  onDeleteClick: () -> Unit = {},
 ) {
+  val detectedNumber = remember(video.name) { RenameNumberingEngine.extractEpisodeNumber(video.name) }
+
   Surface(
     modifier = modifier
       .fillMaxWidth()
       .clickable(onClick = onPlayClick)
       .testTag("video_list_row_${video.documentId}"),
-    shape = RoundedCornerShape(18.dp),
-    color = if (isSelected) ElectricBlueContainer.copy(alpha = 0.55f) else NavyCard,
+    shape = RoundedCornerShape(16.dp),
+    color = when {
+      isSelected -> ElectricBlueContainer.copy(alpha = 0.55f)
+      isPreviewing -> ElectricBlueContainer.copy(alpha = 0.35f)
+      else -> NavyCard
+    },
     border = BorderStroke(
-      width = if (isSelected) 1.5.dp else 1.dp,
-      color = if (isSelected) GoldenAmber else NavyBorder,
+      width = if (isSelected || isPreviewing) 1.5.dp else 1.dp,
+      color = when {
+        isSelected -> GoldenAmber
+        isPreviewing -> ElectricBlueBright
+        else -> NavyBorder
+      },
     ),
   ) {
-    Row(
+    Column(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(10.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+        .padding(horizontal = 10.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-      Checkbox(
-        checked = isSelected,
-        onCheckedChange = { onToggleSelection() },
-        modifier = Modifier
-          .minimumInteractiveComponentSize()
-          .testTag("video_checkbox_${video.documentId}"),
-        colors = CheckboxDefaults.colors(
-          checkedColor = GoldenAmber,
-          uncheckedColor = TextSecondary,
-          checkmarkColor = NavyVoid,
-        ),
-      )
-
-      VideoThumbnailBox(
-        video = video,
-        thumbnailLoader = thumbnailLoader,
-        onPlayClick = onPlayClick,
-        showPlayCenterBadge = false,
-        modifier = Modifier
-          .width(108.dp)
-          .aspectRatio(16f / 10f),
-      )
-
-      Column(
-        modifier = Modifier.weight(1f),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        Text(
-          text = video.name,
-          style = MaterialTheme.typography.titleSmall,
-          color = TextWhite,
-          fontWeight = FontWeight.SemiBold,
-          maxLines = 2,
-          overflow = TextOverflow.Ellipsis,
+        Checkbox(
+          checked = isSelected,
+          onCheckedChange = { onToggleSelection() },
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .testTag("video_checkbox_${video.documentId}"),
+          colors = CheckboxDefaults.colors(
+            checkedColor = GoldenAmber,
+            uncheckedColor = TextSecondary,
+            checkmarkColor = NavyVoid,
+          ),
         )
 
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          Text(
-            text = VideoFormatValidator.formatFileSize(video.sizeBytes),
-            style = MaterialTheme.typography.labelSmall,
-            color = TextSecondary,
-          )
-          Text(
-            text = "•",
-            style = MaterialTheme.typography.labelSmall,
-            color = TextSecondary,
-          )
-          Text(
-            text = video.formatLabel,
-            style = MaterialTheme.typography.labelSmall,
-            color = GoldenAmber,
-          )
-        }
+        VideoThumbnailBox(
+          video = video,
+          thumbnailLoader = thumbnailLoader,
+          onPlayClick = onPlayClick,
+          showPlayCenterBadge = false,
+          modifier = Modifier
+            .width(92.dp)
+            .aspectRatio(16f / 10f),
+        )
 
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Column(
+          modifier = Modifier.weight(1f),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-          VideoTagBadge(
-            video = video,
-            onClick = onQuickPickTag,
-            modifier = Modifier.weight(1f, fill = false),
+          Text(
+            text = video.name,
+            style = MaterialTheme.typography.titleSmall,
+            color = TextWhite,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
           )
-          LocalStatusChip(
-            isProcessed = video.isProcessedLocal,
-            onClick = onToggleLocalStatus,
-          )
+
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            if (detectedNumber != null) {
+              Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = GoldenAmberContainer,
+                border = BorderStroke(0.5.dp, GoldenAmber.copy(alpha = 0.5f)),
+              ) {
+                Text(
+                  text = "#${RenameNumberingEngine.formatSequenceNumber(detectedNumber)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = GoldenAmber,
+                  fontWeight = FontWeight.Bold,
+                  modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+              }
+            }
+            Text(
+              text = VideoFormatValidator.formatDuration(video.durationMs),
+              style = MaterialTheme.typography.labelSmall,
+              color = ElectricBlueBright,
+            )
+            Text(
+              text = "•",
+              style = MaterialTheme.typography.labelSmall,
+              color = TextSecondary,
+            )
+            Text(
+              text = VideoFormatValidator.formatFileSize(video.sizeBytes),
+              style = MaterialTheme.typography.labelSmall,
+              color = TextSecondary,
+            )
+          }
+
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            VideoTagBadge(
+              video = video,
+              onClick = onQuickPickTag,
+              modifier = Modifier.weight(1f, fill = false),
+            )
+            LocalStatusChip(
+              isProcessed = video.isProcessedLocal,
+              onClick = onToggleLocalStatus,
+            )
+          }
         }
       }
 
-      IconButton(
-        onClick = onPlayClick,
-        modifier = Modifier
-          .minimumInteractiveComponentSize()
-          .size(48.dp)
-          .clip(CircleShape)
-          .background(ElectricBlue)
-          .testTag("play_button_${video.documentId}"),
+      // Compact touch-friendly quick action strip: Pratinjau, Rename, Hapus
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        Icon(
-          imageVector = Icons.Filled.PlayArrow,
-          contentDescription = "${stringResource(R.string.action_play)} ${video.name}",
-          tint = TextWhite,
-          modifier = Modifier.size(26.dp),
-        )
+        Surface(
+          modifier = Modifier
+            .weight(1f)
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onPlayClick)
+            .testTag("play_button_${video.documentId}"),
+          shape = RoundedCornerShape(10.dp),
+          color = if (isPreviewing) ElectricBlue else NavySurface,
+          border = BorderStroke(
+            1.dp,
+            if (isPreviewing) ElectricBlueBright else NavyBorder,
+          ),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+          ) {
+            Icon(
+              imageVector = if (isPreviewing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+              contentDescription = "${stringResource(R.string.action_preview)} ${video.name}",
+              tint = if (isPreviewing) TextWhite else GoldenAmber,
+              modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+              text = if (isPreviewing) "Dipratinjau" else stringResource(R.string.action_preview),
+              style = MaterialTheme.typography.labelSmall,
+              color = TextWhite,
+              fontWeight = if (isPreviewing) FontWeight.Bold else FontWeight.Medium,
+            )
+          }
+        }
+
+        Surface(
+          modifier = Modifier
+            .weight(1f)
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onRenameClick)
+            .testTag("rename_video_${video.documentId}"),
+          shape = RoundedCornerShape(10.dp),
+          color = NavySurface,
+          border = BorderStroke(1.dp, ElectricBlueBright.copy(alpha = 0.45f)),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Filled.DriveFileRenameOutline,
+              contentDescription = "Ubah nama ${video.name}",
+              tint = ElectricBlueBright,
+              modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+              text = stringResource(R.string.action_rename),
+              style = MaterialTheme.typography.labelSmall,
+              color = TextWhite,
+              fontWeight = FontWeight.Medium,
+            )
+          }
+        }
+
+        Surface(
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onDeleteClick)
+            .testTag("delete_video_${video.documentId}"),
+          shape = RoundedCornerShape(10.dp),
+          color = ErrorContainerDark.copy(alpha = 0.65f),
+          border = BorderStroke(1.dp, ErrorCoral.copy(alpha = 0.5f)),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Filled.DeleteOutline,
+              contentDescription = "Hapus ${video.name}",
+              tint = ErrorCoral,
+              modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+              text = stringResource(R.string.action_delete),
+              style = MaterialTheme.typography.labelSmall,
+              color = ErrorCoral,
+              fontWeight = FontWeight.Medium,
+            )
+          }
+        }
       }
     }
   }

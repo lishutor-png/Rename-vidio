@@ -39,6 +39,7 @@ class TwoStageRenumberCoordinator(
     folderDisplayName: String,
     tag: TagItem,
     planItems: List<SequentialRenumberPreviewItem>,
+    persistManualOrderFromPlan: Boolean = true,
     onProgress: (stageLabel: String, currentIndex: Int, totalCount: Int, currentFileName: String) -> Unit,
   ): TwoStageRenumberOutcome {
     val changedItems = planItems.filter { it.hasChange }
@@ -123,27 +124,72 @@ class TwoStageRenumberCoordinator(
       }
     }
 
-    // Re-verify sibling name conflicts right before Stage A
+    // Re-verify sibling name conflicts right before Stage A directly against supplied planItems
     val liveSiblingsByParent = HashMap<String, List<Pair<String, String>>>()
     for (parentId in verifiedParents) {
       liveSiblingsByParent[parentId] = videoScanner.querySiblingDocumentsWithIds(treeUri, parentId)
     }
-    val liveRecheckPlan = RenameNumberingEngine.buildSequentialRenumberPlan(
-      tagName = tag.name,
-      orderedVideos = planItems.map { it.video },
-      siblingDocsByParent = liveSiblingsByParent,
-    )
-    if (liveRecheckPlan.conflicts.isNotEmpty()) {
+    val participatingDocIds = planItems.mapNotNullTo(HashSet()) { it.video.documentId.takeIf(String::isNotBlank) }
+    val participatingNamesLower = planItems.mapTo(HashSet()) { it.video.name.lowercase() }
+    val liveConflicts = ArrayList<String>()
+    val seenTargetLowerByParent = HashMap<String, MutableSet<String>>()
+    val reservedTempLowerByParent = HashMap<String, MutableSet<String>>()
+
+    val activeItems = planItems.map { item ->
+      val parentKey = item.video.parentDocumentId
+      val liveSiblings = liveSiblingsByParent[parentKey].orEmpty()
+      val seenTargets = seenTargetLowerByParent.getOrPut(parentKey) { HashSet() }
+      if (!seenTargets.add(item.newName.lowercase())) {
+        liveConflicts.add("Konflik nama ganda dalam batch untuk \"${item.newName}\".")
+      }
+      if (item.hasChange) {
+        val externalConflict = liveSiblings.firstOrNull { (siblingDocId, siblingName) ->
+          val isParticipating = if (siblingDocId.isNotBlank() && participatingDocIds.isNotEmpty()) {
+            siblingDocId in participatingDocIds
+          } else {
+            siblingName.lowercase() in participatingNamesLower
+          }
+          !isParticipating && siblingName.equals(item.newName, ignoreCase = true)
+        }
+        if (externalConflict != null) {
+          liveConflicts.add(
+            "Konflik nama: \"${item.newName}\" sudah digunakan oleh file lain di folder (${externalConflict.second})."
+          )
+        }
+      }
+
+      val usedTempLower = reservedTempLowerByParent.getOrPut(parentKey) {
+        liveSiblings.mapTo(HashSet()) { it.second.lowercase() }.apply {
+          addAll(participatingNamesLower)
+        }
+      }
+      var safeTempName = item.tempName
+      if (safeTempName.lowercase() in usedTempLower || safeTempName.equals(item.newName, ignoreCase = true)) {
+        val ext = RenameNumberingEngine.extractOriginalExtensionWithDot(item.video.name)
+        var attempt = 1
+        while (true) {
+          val candidate = "${RenameNumberingEngine.TEMP_RENUMBER_PREFIX}safe_${item.newNumber}_$attempt$ext"
+          val lower = candidate.lowercase()
+          if (lower !in usedTempLower && !lower.equals(item.newName, ignoreCase = true)) {
+            safeTempName = candidate
+            break
+          }
+          attempt++
+        }
+      }
+      usedTempLower.add(safeTempName.lowercase())
+      if (safeTempName == item.tempName) item else item.copy(tempName = safeTempName)
+    }
+
+    if (liveConflicts.isNotEmpty()) {
       return TwoStageRenumberOutcome(
         flowState = RenumberFlowState.ConflictDetected(
           tagName = tag.name,
-          reasons = liveRecheckPlan.conflicts,
+          reasons = liveConflicts,
         ),
         updatedVideosByOriginalUri = emptyMap(),
       )
     }
-
-    val activeItems = liveRecheckPlan.items
     val activeChangedItems = activeItems.filter { it.hasChange }
     val stageARecords = ArrayList<StageARecord>(activeChangedItems.size)
     val resultsByOldUri = LinkedHashMap<String, RenumberBatchItemResult>()
@@ -297,6 +343,7 @@ class TwoStageRenumberCoordinator(
             newUriString = finalUri,
             markNewProcessed = true,
           )
+          val effectiveTagId = tag.id.ifBlank { record.originalVideo.assignedTagId.orEmpty() }
           tagStore.recordRenameHistory(
             oldName = preview.oldName,
             newName = finalName,
@@ -305,22 +352,24 @@ class TwoStageRenumberCoordinator(
             documentId = record.originalVideo.documentId,
             newDocumentId = finalDocId,
             treeUriString = treeUriString,
-            tagId = tag.id,
+            tagId = effectiveTagId,
             tagName = tag.name,
             status = RenameHistoryStatus.SUCCESS,
           )
-          tagStore.updateAssignmentAfterPhysicalRename(
-            oldUriString = record.originalVideo.uriString,
-            newUriString = finalUri,
-            newDocumentId = finalDocId,
-            treeUriString = treeUriString,
-            actualNewName = finalName,
-            sizeBytes = record.originalVideo.sizeBytes,
-            lastModifiedMs = finalLastMod,
-            tagId = tag.id,
-            manualOrderIndexOverride = preview.newNumber - 1,
-            fallbackInternalId = record.originalVideo.internalVideoId.orEmpty(),
-          )
+          if (effectiveTagId.isNotBlank()) {
+            tagStore.updateAssignmentAfterPhysicalRename(
+              oldUriString = record.originalVideo.uriString,
+              newUriString = finalUri,
+              newDocumentId = finalDocId,
+              treeUriString = treeUriString,
+              actualNewName = finalName,
+              sizeBytes = record.originalVideo.sizeBytes,
+              lastModifiedMs = finalLastMod,
+              tagId = effectiveTagId,
+              manualOrderIndexOverride = if (persistManualOrderFromPlan) index else null,
+              fallbackInternalId = record.originalVideo.internalVideoId.orEmpty(),
+            )
+          }
 
           updatedByOldUri[record.originalVideo.uriString] = record.originalVideo.copy(
             uriString = finalUri,
@@ -328,7 +377,7 @@ class TwoStageRenumberCoordinator(
             name = finalName,
             formatLabel = VideoFormatValidator.extractFormatLabel(finalName, record.originalVideo.mimeType),
             lastModifiedMs = finalLastMod,
-            manualOrderIndex = preview.newNumber - 1,
+            manualOrderIndex = if (persistManualOrderFromPlan) index else record.originalVideo.manualOrderIndex,
           )
           resultsByOldUri[record.originalVideo.uriString] = RenumberBatchItemResult(
             originalName = preview.oldName,
@@ -388,12 +437,14 @@ class TwoStageRenumberCoordinator(
       }
     }
 
-    // All files finalized cleanly: persist full manual order including unchanged items
-    val finalOrderedInternalIds = activeItems.mapNotNull { item ->
-      item.video.internalVideoId?.takeIf(String::isNotBlank)
-    }
-    if (finalOrderedInternalIds.isNotEmpty()) {
-      tagStore.saveManualOrderForTag(treeUriString, tag.id, finalOrderedInternalIds)
+    // All files finalized cleanly: persist full manual order when executing Reorder mode
+    if (persistManualOrderFromPlan && tag.id.isNotBlank()) {
+      val finalOrderedInternalIds = activeItems.mapNotNull { item ->
+        item.video.internalVideoId?.takeIf(String::isNotBlank)
+      }
+      if (finalOrderedInternalIds.isNotEmpty()) {
+        tagStore.saveManualOrderForTag(treeUriString, tag.id, finalOrderedInternalIds)
+      }
     }
 
     val orderedResults = activeItems.mapNotNull { resultsByOldUri[it.video.uriString] }
@@ -456,18 +507,21 @@ class TwoStageRenumberCoordinator(
             newUriString = recoverResult.newUriString,
             markNewProcessed = rec.originalVideo.isProcessedLocal,
           )
-          tagStore.updateAssignmentAfterPhysicalRename(
-            oldUriString = rec.originalVideo.uriString,
-            newUriString = recoverResult.newUriString,
-            newDocumentId = recoverResult.newDocumentId,
-            treeUriString = treeUriString,
-            actualNewName = recoverResult.actualNewName,
-            sizeBytes = rec.originalVideo.sizeBytes,
-            lastModifiedMs = recoverResult.actualLastModifiedMs,
-            tagId = tag.id,
-            manualOrderIndexOverride = null,
-            fallbackInternalId = rec.originalVideo.internalVideoId.orEmpty(),
-          )
+          val effectiveTagId = tag.id.ifBlank { rec.originalVideo.assignedTagId.orEmpty() }
+          if (effectiveTagId.isNotBlank()) {
+            tagStore.updateAssignmentAfterPhysicalRename(
+              oldUriString = rec.originalVideo.uriString,
+              newUriString = recoverResult.newUriString,
+              newDocumentId = recoverResult.newDocumentId,
+              treeUriString = treeUriString,
+              actualNewName = recoverResult.actualNewName,
+              sizeBytes = rec.originalVideo.sizeBytes,
+              lastModifiedMs = recoverResult.actualLastModifiedMs,
+              tagId = effectiveTagId,
+              manualOrderIndexOverride = null,
+              fallbackInternalId = rec.originalVideo.internalVideoId.orEmpty(),
+            )
+          }
           updatedByOldUri[rec.originalVideo.uriString] = rec.originalVideo.copy(
             uriString = recoverResult.newUriString,
             documentId = recoverResult.newDocumentId,
@@ -506,18 +560,21 @@ class TwoStageRenumberCoordinator(
             newUriString = rec.tempUriString,
             markNewProcessed = rec.originalVideo.isProcessedLocal,
           )
-          tagStore.updateAssignmentAfterPhysicalRename(
-            oldUriString = rec.originalVideo.uriString,
-            newUriString = rec.tempUriString,
-            newDocumentId = rec.tempDocId,
-            treeUriString = treeUriString,
-            actualNewName = preview.tempName,
-            sizeBytes = rec.originalVideo.sizeBytes,
-            lastModifiedMs = rec.tempLastModifiedMs,
-            tagId = tag.id,
-            manualOrderIndexOverride = null,
-            fallbackInternalId = rec.originalVideo.internalVideoId.orEmpty(),
-          )
+          val effectiveTagId = tag.id.ifBlank { rec.originalVideo.assignedTagId.orEmpty() }
+          if (effectiveTagId.isNotBlank()) {
+            tagStore.updateAssignmentAfterPhysicalRename(
+              oldUriString = rec.originalVideo.uriString,
+              newUriString = rec.tempUriString,
+              newDocumentId = rec.tempDocId,
+              treeUriString = treeUriString,
+              actualNewName = preview.tempName,
+              sizeBytes = rec.originalVideo.sizeBytes,
+              lastModifiedMs = rec.tempLastModifiedMs,
+              tagId = effectiveTagId,
+              manualOrderIndexOverride = null,
+              fallbackInternalId = rec.originalVideo.internalVideoId.orEmpty(),
+            )
+          }
           updatedByOldUri[rec.originalVideo.uriString] = rec.originalVideo.copy(
             uriString = rec.tempUriString,
             documentId = rec.tempDocId,

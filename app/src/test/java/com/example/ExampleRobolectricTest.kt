@@ -306,8 +306,8 @@ class ExampleRobolectricTest {
     testDispatcher.scheduler.advanceUntilIdle()
     composeTestRule.waitForIdle()
 
-    composeTestRule.onNodeWithTag("video_grid").assertIsDisplayed()
-    composeTestRule.onNodeWithTag("video_grid").performScrollToNode(hasTestTag("video_checkbox_vid_1"))
+    composeTestRule.onNodeWithTag("video_list").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("video_list").performScrollToNode(hasTestTag("video_checkbox_vid_1"))
     composeTestRule.onNodeWithTag("video_checkbox_vid_1").performClick()
     testDispatcher.scheduler.advanceUntilIdle()
     composeTestRule.waitForIdle()
@@ -322,15 +322,15 @@ class ExampleRobolectricTest {
     testDispatcher.scheduler.advanceUntilIdle()
     composeTestRule.waitForIdle()
 
-    // Toggle to list view
-    composeTestRule.onNodeWithTag("video_grid").performScrollToNode(hasTestTag("view_mode_list_button"))
-    composeTestRule.onNodeWithTag("view_mode_list_button").performClick()
+    // Toggle to grid view
+    composeTestRule.onNodeWithTag("video_list").performScrollToNode(hasTestTag("view_mode_grid_button"))
+    composeTestRule.onNodeWithTag("view_mode_grid_button").performClick()
     testDispatcher.scheduler.advanceUntilIdle()
     composeTestRule.waitForIdle()
 
-    composeTestRule.onNodeWithTag("video_list").assertIsDisplayed()
-    composeTestRule.onNodeWithTag("video_list").performScrollToNode(hasTestTag("video_list_row_vid_1"))
-    composeTestRule.onNodeWithTag("video_list_row_vid_1").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("video_grid").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("video_grid").performScrollToNode(hasTestTag("video_grid_card_vid_1"))
+    composeTestRule.onNodeWithTag("video_grid_card_vid_1").assertIsDisplayed()
   }
 
   @Test
@@ -466,6 +466,14 @@ class ExampleRobolectricTest {
           onClearCache = {},
           onResetLocalStatus = {},
           onDismissBanner = {},
+          onOpenBulkRenameSelection = viewModel::openBulkRenameForVideos,
+          onOpenBulkRenameForGroup = viewModel::openBulkRenameForGroup,
+          onSelectBulkRenameSourceTag = viewModel::selectBulkRenameSourceTag,
+          onUpdateBulkRenameConfig = viewModel::updateBulkRenameConfig,
+          onPrepareBulkRenamePreview = viewModel::prepareBulkRenamePreview,
+          onBackToBulkRenameConfig = viewModel::backToBulkRenameConfig,
+          onConfirmBulkRename = viewModel::confirmBulkRename,
+          onDismissBulkRenameFlow = viewModel::dismissBulkRenameFlow,
         )
       }
     }
@@ -482,8 +490,8 @@ class ExampleRobolectricTest {
     testDispatcher.scheduler.advanceUntilIdle()
     composeTestRule.waitForIdle()
 
-    // Select both videos
-    composeTestRule.onNodeWithTag("video_grid").performScrollToNode(hasTestTag("video_checkbox_vid_1"))
+    // Select both videos in default list view
+    composeTestRule.onNodeWithTag("video_list").performScrollToNode(hasTestTag("video_checkbox_vid_1"))
     composeTestRule.onNodeWithTag("video_checkbox_vid_1").performClick()
     testDispatcher.scheduler.advanceUntilIdle()
     composeTestRule.waitForIdle()
@@ -491,33 +499,32 @@ class ExampleRobolectricTest {
     testDispatcher.scheduler.advanceUntilIdle()
     composeTestRule.waitForIdle()
 
-    // Tap Rename -> Tag picker opens in rename mode
+    // Tap Rename Massal -> Bulk rename config opens, then proceed to preview
     composeTestRule.onNodeWithTag("rename_selected_button").performClick()
     composeTestRule.waitForIdle()
-    composeTestRule.onNodeWithTag("tag_picker_sheet").assertIsDisplayed()
-    composeTestRule.onNodeWithTag("confirm_apply_tag_button").performClick()
+    composeTestRule.onNodeWithTag("bulk_rename_config_dialog").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("bulk_rename_preview_button").performClick()
     testDispatcher.scheduler.advanceUntilIdle()
     composeTestRule.waitForIdle()
 
     // Preview dialog must appear before any physical change
-    composeTestRule.onNodeWithTag("rename_preview_dialog").assertIsDisplayed()
-    composeTestRule.onNodeWithText("Dokumentasi_001.mkv").assertIsDisplayed()
-    composeTestRule.onNodeWithText("Dokumentasi_002.mp4").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("renumber_preview_dialog").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Dokumentasi_001.mp4").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Dokumentasi_002.mkv").assertIsDisplayed()
 
     // Confirm Rename
-    composeTestRule.onNodeWithTag("confirm_rename_button").performClick()
+    composeTestRule.onNodeWithTag("renumber_preview_confirm_button").performClick()
     testDispatcher.scheduler.advanceUntilIdle()
     composeTestRule.waitForIdle()
 
     // Result dialog displays success count and closes cleanly
-    composeTestRule.onNodeWithTag("rename_result_dialog").assertIsDisplayed()
-    composeTestRule.onNodeWithText("2 file").assertIsDisplayed()
-    composeTestRule.onNodeWithTag("close_rename_result_button").performClick()
+    composeTestRule.onNodeWithTag("renumber_result_dialog").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("close_renumber_result_button").performClick()
     testDispatcher.scheduler.advanceUntilIdle()
     composeTestRule.waitForIdle()
 
     assertEquals(
-      listOf("Dokumentasi_001.mkv", "Dokumentasi_002.mp4"),
+      listOf("Dokumentasi_001.mp4", "Dokumentasi_002.mkv"),
       viewModel.uiState.value.displayedVideos.map { it.name },
     )
     assertEquals(2, viewModel.uiState.value.summary.processedCount)
