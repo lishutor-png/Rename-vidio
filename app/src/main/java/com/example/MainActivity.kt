@@ -6,7 +6,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Base64
-import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -43,6 +42,7 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
@@ -60,6 +60,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.data.SafDiagnostics
 import com.example.ui.MainViewModel
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ReorderScreen
@@ -74,7 +75,6 @@ import com.example.ui.theme.NavyVoid
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextWhite
 
-private const val SAF_PICKER_LOG_TAG = "LishSafPicker"
 private const val ROUTE_HOME = "home"
 private const val ROUTE_REORDER = "reorder"
 private const val ROUTE_TAGS = "tags"
@@ -86,11 +86,18 @@ private const val ROUTE_PLAYER = "player?$ARG_VIDEO_URI={$ARG_VIDEO_URI}&$ARG_VI
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    SafDiagnostics.installUncaughtHandler(applicationContext)
+    SafDiagnostics.markStage("0_ACTIVITY_ON_CREATE", "savedState=${savedInstanceState != null}")
     enableEdgeToEdge()
     val factory = MainViewModel.provideFactory(application)
     setContent {
       LishNameVidioTheme {
         val viewModel: MainViewModel = viewModel(factory = factory)
+        LaunchedEffect(Unit) {
+          SafDiagnostics.consumeLastUncaughtCrash(applicationContext)?.let { crashSummary ->
+            viewModel.reportLastSessionDiagnosticCrash(crashSummary)
+          }
+        }
         LishNameVidioApp(viewModel = viewModel)
       }
     }
@@ -116,24 +123,39 @@ fun LishNameVidioApp(
   val folderPickerLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.StartActivityForResult()
   ) { result ->
-    val resultCode = result.resultCode
-    val resultIntent = result.data
-    val treeUri = resultIntent?.data
-    val grantedFlags = resultIntent?.flags ?: 0
-    Log.d(
-      SAF_PICKER_LOG_TAG,
-      "Picker result received: resultCode=$resultCode, hasData=${resultIntent != null}, hasUri=${treeUri != null && treeUri != Uri.EMPTY}, flags=0x${grantedFlags.toString(16)}",
-    )
-    if (resultCode != Activity.RESULT_OK) {
-      return@rememberLauncherForActivityResult
-    }
-    if (treeUri == null || treeUri == Uri.EMPTY || treeUri.toString().isBlank()) {
-      viewModel.reportFolderPickerError(
-        "URI folder dari pemilih sistem kosong atau tidak valid. Silakan pilih folder lagi."
+    try {
+      val resultCode = result.resultCode
+      val resultIntent = result.data
+      val treeUri = resultIntent?.data
+      val grantedFlags = resultIntent?.flags ?: 0
+      SafDiagnostics.markStage(
+        "2_PICKER_RESULT_RECEIVED",
+        "resultCode=$resultCode hasData=${resultIntent != null} uriReceived=${treeUri != null} isEmpty=${treeUri == Uri.EMPTY} flags=0x${grantedFlags.toString(16)} uri=${treeUri ?: "null"}",
       )
-      return@rememberLauncherForActivityResult
+      if (resultCode != Activity.RESULT_OK) {
+        SafDiagnostics.logWarn("2_PICKER_NOT_OK", "resultCode=$resultCode")
+        return@rememberLauncherForActivityResult
+      }
+      if (treeUri == null || treeUri == Uri.EMPTY || treeUri.toString().isBlank()) {
+        val msg = SafDiagnostics.formatDiagnosticError(
+          "2_PICKER_URI_NULL_OR_EMPTY",
+          "URI folder dari pemilih sistem kosong atau tidak valid.",
+        )
+        SafDiagnostics.logWarn("2_PICKER_URI_NULL_OR_EMPTY", msg)
+        viewModel.reportFolderPickerError(msg)
+        return@rememberLauncherForActivityResult
+      }
+      viewModel.onFolderSelected(treeUri, grantedFlags)
+    } catch (t: Throwable) {
+      SafDiagnostics.logError("2_PICKER_CALLBACK_EX", "Exception inside ActivityResult callback", t)
+      viewModel.reportFolderPickerError(
+        SafDiagnostics.formatDiagnosticError(
+          "2_PICKER_CALLBACK_EX",
+          "Exception pada callback hasil pemilihan folder.",
+          t,
+        )
+      )
     }
-    viewModel.onFolderSelected(treeUri, grantedFlags)
   }
 
   val launchFolderPicker: () -> Unit = {
@@ -148,12 +170,20 @@ fun LishNameVidioApp(
             Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
         )
       }
+      SafDiagnostics.markStage(
+        "1_LAUNCH_OPEN_DOCUMENT_TREE",
+        "action=${intent.action} flags=0x${intent.flags.toString(16)}",
+      )
       runCatching {
         folderPickerLauncher.launch(intent)
       }.onFailure { err ->
-        Log.e(SAF_PICKER_LOG_TAG, "Failed launching SAF picker: ${err.javaClass.simpleName}")
+        SafDiagnostics.logError("1_LAUNCH_PICKER_EX", "Failed launching ACTION_OPEN_DOCUMENT_TREE", err)
         viewModel.reportFolderPickerError(
-          "Pemilih folder sistem gagal dibuka (${err.localizedMessage ?: err.javaClass.simpleName})."
+          SafDiagnostics.formatDiagnosticError(
+            "1_LAUNCH_PICKER_EX",
+            "Pemilih folder sistem gagal dibuka.",
+            err,
+          )
         )
       }
     }

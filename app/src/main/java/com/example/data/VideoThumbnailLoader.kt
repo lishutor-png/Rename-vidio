@@ -109,15 +109,19 @@ class VideoThumbnailLoader(
         }
       } catch (ce: CancellationException) {
         throw ce
-      } catch (_: OutOfMemoryError) {
+      } catch (oom: OutOfMemoryError) {
+        SafDiagnostics.logError("9_THUMB_OOM", "uri=$uriString", oom)
         memoryCache.trimToSize(maxCacheKb / 2)
         ThumbnailLoadOutcome.Failed("Memori terbatas")
-      } catch (_: SecurityException) {
+      } catch (se: SecurityException) {
+        SafDiagnostics.logError("9_THUMB_SECURITY_EX", "uri=$uriString", se)
         ThumbnailLoadOutcome.Failed("Izin akses ditolak")
-      } catch (_: IOException) {
+      } catch (ioe: IOException) {
+        SafDiagnostics.logError("9_THUMB_IO_EX", "uri=$uriString", ioe)
         ThumbnailLoadOutcome.Failed("File tidak dapat dibaca")
-      } catch (_: Throwable) {
-        ThumbnailLoadOutcome.Failed("Pratinjau gagal dimuat")
+      } catch (t: Throwable) {
+        SafDiagnostics.logError("9_THUMB_EX", "uri=$uriString", t)
+        ThumbnailLoadOutcome.Failed("Pratinjau gagal (${t.javaClass.simpleName})")
       }
     }
   }
@@ -266,13 +270,16 @@ class VideoThumbnailLoader(
       } else {
         BitmapExtractResult.Error("Thumbnail tidak tersedia")
       }
-    } catch (_: SecurityException) {
+    } catch (se: SecurityException) {
+      SafDiagnostics.logError("9_THUMB_RETRIEVER_SEC", "uri=$uri", se)
       BitmapExtractResult.Error("Izin baca ditolak")
-    } catch (_: OutOfMemoryError) {
+    } catch (oom: OutOfMemoryError) {
+      SafDiagnostics.logError("9_THUMB_RETRIEVER_OOM", "uri=$uri", oom)
       memoryCache.trimToSize(maxCacheKb / 2)
       BitmapExtractResult.Error("Memori tidak cukup")
-    } catch (_: Throwable) {
-      BitmapExtractResult.Error("Format/frame rusak")
+    } catch (t: Throwable) {
+      SafDiagnostics.logError("9_THUMB_RETRIEVER_EX", "uri=$uri", t)
+      BitmapExtractResult.Error("Frame gagal (${t.javaClass.simpleName})")
     } finally {
       runCatching { retriever.release() }
     }

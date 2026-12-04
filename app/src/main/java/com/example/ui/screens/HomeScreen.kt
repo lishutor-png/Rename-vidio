@@ -66,6 +66,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.SafDiagnostics
 import com.example.data.TagMutationResult
 import com.example.data.VideoThumbnailLoader
 import com.example.model.BulkRenameConfig
@@ -206,6 +207,21 @@ fun HomeScreen(
     uiState.displayedVideos.take(visibleVideoLimit)
   }
   val hasMorePagedVideos = pagedVideos.size < uiState.displayedVideos.size
+
+  LaunchedEffect(
+    uiState.folderInfo?.treeUriString,
+    uiState.scanStatus,
+    uiState.displayedVideos.size,
+    uiState.viewMode,
+  ) {
+    SafDiagnostics.markStage(
+      "8_COMPOSE_HOME_STATE",
+      "hasFolder=${uiState.folderInfo != null} status=${uiState.scanStatus::class.simpleName} totalFound=${uiState.totalFoundCount} displayed=${uiState.displayedVideos.size} paged=${pagedVideos.size} viewMode=${uiState.viewMode}",
+    )
+    if (uiState.scanStatus is ScanStatus.Error) {
+      SafDiagnostics.logWarn("8_COMPOSE_ERROR_SHOWN", uiState.scanStatus.message)
+    }
+  }
 
   BoxWithConstraints(
     modifier = modifier

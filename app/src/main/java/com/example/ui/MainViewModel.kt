@@ -14,6 +14,7 @@ import com.example.data.PreferencesStore
 import com.example.data.RenameNumberingEngine
 import com.example.data.RoomTagRepository
 import com.example.data.SafDeleteResult
+import com.example.data.SafDiagnostics
 import com.example.data.SafFolderValidationResult
 import com.example.data.SafRenameResult
 import com.example.data.SafVideoScannerRepository
@@ -71,8 +72,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
-
-private const val VM_SAF_LOG_TAG = "LishSafViewModel"
 
 data class MainUiState(
   val folderInfo: FolderInfo? = null,
@@ -492,6 +491,21 @@ class MainViewModel(
       tagBackupFlowState = phase5Bundle.tagBackupFlowState,
     )
   }
+    .catch { err ->
+      if (err is CancellationException) throw err
+      SafDiagnostics.logError("UI_STATE_COMBINE_EX", "Unhandled exception in uiState combine", err)
+      val diagMsg = SafDiagnostics.formatDiagnosticError(
+        "UI_STATE_COMBINE_EX",
+        "Terjadi kesalahan saat memproses daftar video di UI.",
+        err,
+      )
+      emit(
+        MainUiState(
+          scanStatus = ScanStatus.Error(diagMsg),
+          bannerMessage = diagMsg,
+        )
+      )
+    }
     .flowOn(defaultDispatcher)
     .stateIn(
       scope = viewModelScope,
@@ -564,8 +578,16 @@ class MainViewModel(
     }
   }
 
+  fun reportLastSessionDiagnosticCrash(summary: String) {
+    SafDiagnostics.logWarn("PREVIOUS_SESSION_CRASH", summary)
+    bannerMessageFlow.value = summary
+    if (scanStatusFlow.value is ScanStatus.NoFolder) {
+      scanStatusFlow.value = ScanStatus.Error(summary)
+    }
+  }
+
   fun reportFolderPickerError(message: String) {
-    Log.w(VM_SAF_LOG_TAG, "Folder picker error reported")
+    SafDiagnostics.logWarn("PICKER_ERROR", message)
     scanStatusFlow.value = ScanStatus.Error(message)
     bannerMessageFlow.value = message
   }
@@ -574,14 +596,14 @@ class MainViewModel(
   fun onFolderSelected(treeUri: Uri, grantedFlags: Int? = null) {
     val selectionKey = "${treeUri}_${grantedFlags ?: -1}"
     if (folderSelectionJob?.isActive == true && lastSelectionKey == selectionKey) {
-      Log.d(VM_SAF_LOG_TAG, "Duplicate folder selection ignored while active")
+      SafDiagnostics.logWarn("3_VM_DUPLICATE_IGNORED", "selectionKey=$selectionKey")
       return
     }
     lastSelectionKey = selectionKey
 
-    Log.d(
-      VM_SAF_LOG_TAG,
-      "Folder URI received: scheme=${treeUri.scheme}, authority=${treeUri.authority}, hasGrantedFlags=${grantedFlags != null}",
+    SafDiagnostics.markStage(
+      "3_VM_FOLDER_SELECTED",
+      "uriReceived=true uri=$treeUri scheme=${treeUri.scheme} authority=${treeUri.authority} grantedFlags=${grantedFlags?.let { "0x${it.toString(16)}" } ?: "null"}",
     )
 
     // Cancel any startup restore or previous selection/scan so there are never competing scans
@@ -590,65 +612,96 @@ class MainViewModel(
     scanJob?.cancel()
 
     folderSelectionJob = viewModelScope.launch {
-      if (treeUri == Uri.EMPTY || treeUri.toString().isBlank()) {
-        reportFolderPickerError("URI folder kosong atau tidak valid. Silakan pilih folder video lagi.")
-        return@launch
-      }
-
-      val validation = withContext(ioDispatcher) {
-        runCatching {
-          videoScanner.validateFolderAccess(treeUri, grantedFlags)
-        }.getOrElse { error ->
-          if (error is CancellationException) throw error
-          Log.w(VM_SAF_LOG_TAG, "validateFolderAccess threw ${error.javaClass.simpleName}")
-          SafFolderValidationResult.Invalid(
-            "Gagal memvalidasi akses folder (${error.localizedMessage ?: error.javaClass.simpleName}). Data Anda tetap aman."
+      try {
+        if (treeUri == Uri.EMPTY || treeUri.toString().isBlank()) {
+          reportFolderPickerError(
+            SafDiagnostics.formatDiagnosticError(
+              "3_VM_URI_EMPTY",
+              "URI folder kosong atau tidak valid. Silakan pilih folder video lagi.",
+            )
           )
-        }
-      }
-
-      when (validation) {
-        is SafFolderValidationResult.Invalid -> {
-          Log.w(VM_SAF_LOG_TAG, "Folder validation rejected selection; preserving saved state and user data")
-          scanStatusFlow.value = ScanStatus.Error(validation.message)
-          bannerMessageFlow.value = validation.message
           return@launch
         }
-        is SafFolderValidationResult.Valid -> {
-          Log.d(
-            VM_SAF_LOG_TAG,
-            "Folder validation succeeded: persistedRead=${validation.hasPersistedRead}, persistedWrite=${validation.hasPersistedWrite}",
-          )
-          bannerMessageFlow.value = null
-          selectedVideoUrisFlow.value = emptySet()
-          renameFlowStateFlow.value = RenameFlowState.Idle
-          renumberFlowStateFlow.value = RenumberFlowState.Idle
-          bulkRenameFlowStateFlow.value = BulkRenameFlowState.Idle
-          individualRenameStateFlow.value = IndividualRenameFlowState.Idle
-          deleteFlowStateFlow.value = DeleteFlowState.Idle
-          homePreviewVideoKeyFlow.value = null
-          reorderPreviewVideoKeyFlow.value = null
-          selectedGroupFilterFlow.value = GroupFilter.All
-          workingOrderByTagFlow.value = emptyMap()
-          dismissedGapTagsFlow.value = emptySet()
 
-          hasWritePermissionFlow.value = validation.hasPersistedWrite
-          if (!validation.hasPersistedRead) {
-            bannerMessageFlow.value =
-              "Izin permanen tidak diberikan oleh penyedia; folder dibuka untuk sesi saat ini."
-          } else if (!validation.hasPersistedWrite) {
-            bannerMessageFlow.value =
-              "Folder dibuka dalam mode baca saja karena penyedia penyimpanan tidak memberi izin tulis."
-          }
-
+        val validation = withContext(ioDispatcher) {
           runCatching {
-            preferencesStore.saveLastFolder(treeUri.toString(), validation.folderName)
-          }.onFailure { err ->
-            Log.w(VM_SAF_LOG_TAG, "Failed saving last folder prefs: ${err.javaClass.simpleName}")
+            videoScanner.validateFolderAccess(treeUri, grantedFlags)
+          }.getOrElse { error ->
+            if (error is CancellationException) throw error
+            SafDiagnostics.logError("4_VALIDATE_EXCEPTION", "uri=$treeUri", error)
+            SafFolderValidationResult.Invalid(
+              SafDiagnostics.formatDiagnosticError(
+                "4_VALIDATE_EXCEPTION",
+                "Gagal memvalidasi akses folder.",
+                error,
+              )
+            )
           }
-
-          startScanningFolder(treeUri)
         }
+
+        when (validation) {
+          is SafFolderValidationResult.Invalid -> {
+            SafDiagnostics.logWarn("4_VALIDATE_REJECTED", validation.message)
+            scanStatusFlow.value = ScanStatus.Error(validation.message)
+            bannerMessageFlow.value = validation.message
+            return@launch
+          }
+          is SafFolderValidationResult.Valid -> {
+            SafDiagnostics.markStage(
+              "4_VALIDATE_ACCEPTED",
+              "folderName=${validation.folderName} persistedRead=${validation.hasPersistedRead} persistedWrite=${validation.hasPersistedWrite}",
+            )
+            bannerMessageFlow.value = null
+            selectedVideoUrisFlow.value = emptySet()
+            renameFlowStateFlow.value = RenameFlowState.Idle
+            renumberFlowStateFlow.value = RenumberFlowState.Idle
+            bulkRenameFlowStateFlow.value = BulkRenameFlowState.Idle
+            individualRenameStateFlow.value = IndividualRenameFlowState.Idle
+            deleteFlowStateFlow.value = DeleteFlowState.Idle
+            homePreviewVideoKeyFlow.value = null
+            reorderPreviewVideoKeyFlow.value = null
+            selectedGroupFilterFlow.value = GroupFilter.All
+            workingOrderByTagFlow.value = emptyMap()
+            dismissedGapTagsFlow.value = emptySet()
+
+            hasWritePermissionFlow.value = validation.hasPersistedWrite
+            if (!validation.hasPersistedRead) {
+              bannerMessageFlow.value =
+                "Izin permanen tidak diberikan oleh penyedia; folder dibuka untuk sesi saat ini."
+            } else if (!validation.hasPersistedWrite) {
+              bannerMessageFlow.value =
+                "Folder dibuka dalam mode baca saja karena penyedia penyimpanan tidak memberi izin tulis."
+            }
+
+            SafDiagnostics.markStage("5_SAVE_PREFS_START", "folderName=${validation.folderName}")
+            runCatching {
+              preferencesStore.saveLastFolder(treeUri.toString(), validation.folderName)
+            }.onSuccess {
+              SafDiagnostics.markStage("5_SAVE_PREFS_END", "saved=true")
+            }.onFailure { err ->
+              SafDiagnostics.logError("5_SAVE_PREFS_ERR", "uri=$treeUri", err)
+              bannerMessageFlow.value = SafDiagnostics.formatDiagnosticError(
+                "5_SAVE_PREFS_ERR",
+                "Gagal menyimpan preferensi folder.",
+                err,
+              )
+            }
+
+            startScanningFolder(treeUri)
+          }
+        }
+      } catch (ce: CancellationException) {
+        SafDiagnostics.logWarn("3_VM_SELECTION_CANCELLED", "uri=$treeUri")
+        throw ce
+      } catch (t: Throwable) {
+        SafDiagnostics.logError("3_VM_SELECTION_UNEXPECTED_EX", "uri=$treeUri", t)
+        val diag = SafDiagnostics.formatDiagnosticError(
+          "3_VM_SELECTION_UNEXPECTED_EX",
+          "Terjadi exception saat memproses folder terpilih.",
+          t,
+        )
+        scanStatusFlow.value = ScanStatus.Error(diag)
+        bannerMessageFlow.value = diag
       }
     }
   }
@@ -667,36 +720,57 @@ class MainViewModel(
   private fun startScanningFolder(treeUri: Uri) {
     scanJob?.cancel()
     scanJob = viewModelScope.launch {
+      SafDiagnostics.markStage("6_VM_SCAN_LAUNCH", "uri=$treeUri")
       rawVideosFlow.value = emptyList()
       scanStatusFlow.value = ScanStatus.Scanning(0)
 
       videoScanner.scanFolder(treeUri)
         .catch { error ->
           if (error is CancellationException) throw error
-          scanStatusFlow.value = ScanStatus.Error(
-            "Akses folder perlu diperiksa (${error.localizedMessage ?: error.javaClass.simpleName}). Data pengguna tetap aman."
+          SafDiagnostics.logError("6_VM_SCAN_FLOW_CATCH", "uri=$treeUri", error)
+          val diag = SafDiagnostics.formatDiagnosticError(
+            "6_VM_SCAN_FLOW_CATCH",
+            "Akses folder bermasalah saat pemindaian.",
+            error,
           )
+          scanStatusFlow.value = ScanStatus.Error(diag)
+          bannerMessageFlow.value = diag
         }
         .collect { event ->
           when (event) {
             is ScanEvent.Progress -> {
+              SafDiagnostics.markStage("7_VM_SCAN_PROGRESS", "count=${event.discoveredCount}")
               scanStatusFlow.value = ScanStatus.Scanning(event.discoveredCount)
             }
             is ScanEvent.PartialBatch -> {
+              SafDiagnostics.markStage("7_VM_SCAN_PARTIAL", "count=${event.videos.size}")
               rawVideosFlow.value = event.videos
             }
             is ScanEvent.Completed -> {
+              SafDiagnostics.markStage("8_VM_SCAN_COMPLETED", "count=${event.videos.size}")
               rawVideosFlow.value = event.videos
               scanStatusFlow.value = ScanStatus.Ready
               cacheSizeBytesFlow.value = withContext(ioDispatcher) {
                 runCatching { thumbnailLoader.calculateDiskCacheBytes() }.getOrDefault(0L)
               }
+              SafDiagnostics.markStage("8B_RECONCILE_START", "count=${event.videos.size}")
               runCatching {
                 tagStore.reconcileScannedFolder(treeUri.toString(), event.videos)
+              }.onSuccess {
+                SafDiagnostics.markStage("8C_RECONCILE_END", "ok=true")
+              }.onFailure { err ->
+                SafDiagnostics.logError("8C_RECONCILE_ERR", "uri=$treeUri", err)
+                bannerMessageFlow.value = SafDiagnostics.formatDiagnosticError(
+                  "8C_RECONCILE_ERR",
+                  "Daftar video dimuat, namun sinkronisasi tag gagal.",
+                  err,
+                )
               }
             }
             is ScanEvent.Failed -> {
+              SafDiagnostics.logWarn("7_VM_SCAN_FAILED_EVENT", event.message)
               scanStatusFlow.value = ScanStatus.Error(event.message)
+              bannerMessageFlow.value = event.message
             }
           }
         }

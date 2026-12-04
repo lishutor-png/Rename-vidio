@@ -21,8 +21,6 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.FileNotFoundException
 
-private const val SAF_LOG_TAG = "LishSafScanner"
-
 sealed interface SafFolderValidationResult {
   data class Valid(
     val rootDocumentId: String,
@@ -163,8 +161,10 @@ class SafVideoScannerRepository(
         treeUri,
         Intent.FLAG_GRANT_READ_URI_PERMISSION,
       )
+      SafDiagnostics.markStage("3B_PERSIST_READ_OK", "uri=$treeUri")
       true
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      SafDiagnostics.logError("3B_PERSIST_READ_ERR", "uri=$treeUri", t)
       false
     }
   }
@@ -175,8 +175,10 @@ class SafVideoScannerRepository(
         treeUri,
         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
       )
+      SafDiagnostics.markStage("3B_PERSIST_RW_OK", "uri=$treeUri")
       true
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      SafDiagnostics.logError("3B_PERSIST_RW_ERR", "Fallback to READ-only for uri=$treeUri", t)
       // Fallback to read-only if the storage provider does not grant persistable write access
       takePersistableReadPermission(treeUri)
       false
@@ -187,19 +189,30 @@ class SafVideoScannerRepository(
     val modeFlags = grantedFlags and (
       Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     )
+    SafDiagnostics.markStage(
+      "3A_PERSIST_PERMISSION_START",
+      "grantedFlags=0x${grantedFlags.toString(16)} modeFlags=0x${modeFlags.toString(16)} uri=$treeUri",
+    )
     if (modeFlags == 0) {
-      Log.w(SAF_LOG_TAG, "Persisted permission skipped: no READ/WRITE flag in result intent")
+      SafDiagnostics.logWarn(
+        "3B_PERSIST_PERMISSION_SKIPPED",
+        "No READ/WRITE flag in result intent (grantedFlags=0x${grantedFlags.toString(16)})",
+      )
       return false
     }
 
     return try {
       context.contentResolver.takePersistableUriPermission(treeUri, modeFlags)
-      Log.d(SAF_LOG_TAG, "Persisted URI permission granted for modeFlags=0x${modeFlags.toString(16)}")
+      SafDiagnostics.markStage(
+        "3B_PERSIST_PERMISSION_OK",
+        "modeFlags=0x${modeFlags.toString(16)}",
+      )
       true
     } catch (se: SecurityException) {
-      Log.w(
-        SAF_LOG_TAG,
-        "takePersistableUriPermission(modeFlags=0x${modeFlags.toString(16)}) threw SecurityException; retrying READ if granted",
+      SafDiagnostics.logError(
+        "3B_PERSIST_PERMISSION_SECURITY_EX",
+        "modeFlags=0x${modeFlags.toString(16)}",
+        se,
       )
       val hasReadFlag = (modeFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0
       val hadWriteFlag = (modeFlags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0
@@ -208,9 +221,10 @@ class SafVideoScannerRepository(
       }
       false
     } catch (t: Throwable) {
-      Log.w(
-        SAF_LOG_TAG,
-        "takePersistableUriPermission failed: ${t.javaClass.simpleName}",
+      SafDiagnostics.logError(
+        "3B_PERSIST_PERMISSION_ERROR",
+        "modeFlags=0x${modeFlags.toString(16)}",
+        t,
       )
       false
     }
@@ -220,29 +234,48 @@ class SafVideoScannerRepository(
     treeUri: Uri,
     grantedFlags: Int?,
   ): SafFolderValidationResult = withContext(Dispatchers.IO) {
+    SafDiagnostics.markStage(
+      "4A_VALIDATE_URI_START",
+      "uri=$treeUri scheme=${treeUri.scheme} authority=${treeUri.authority} grantedFlags=${grantedFlags?.let { "0x${it.toString(16)}" } ?: "null"}",
+    )
     val rawUri = treeUri.toString()
     if (treeUri == Uri.EMPTY || rawUri.isBlank()) {
-      Log.w(SAF_LOG_TAG, "Folder validation failed: empty URI")
+      SafDiagnostics.logWarn("4A_VALIDATE_URI_EMPTY", "Empty URI")
       return@withContext SafFolderValidationResult.Invalid(
-        "URI folder kosong atau tidak valid. Silakan pilih folder video lagi."
+        SafDiagnostics.formatDiagnosticError(
+          "4A_VALIDATE_URI_EMPTY",
+          "URI folder kosong atau tidak valid. Silakan pilih folder video lagi.",
+        )
       )
     }
 
     val isTreeUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-      runCatching { DocumentsContract.isTreeUri(treeUri) }.getOrDefault(false)
+      runCatching { DocumentsContract.isTreeUri(treeUri) }
+        .onFailure { SafDiagnostics.logError("4A_IS_TREE_URI_EX", "uri=$treeUri", it) }
+        .getOrDefault(false)
     } else {
       true
     }
 
-    val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+    val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }
+      .onFailure { SafDiagnostics.logError("4A_GET_TREE_DOC_ID_EX", "uri=$treeUri", it) }
+      .getOrNull()
+
+    SafDiagnostics.markStage(
+      "4A_VALIDATE_URI_PARSED",
+      "isTreeUri=$isTreeUri rootDocId=${rootDocId ?: "null"}",
+    )
+
     if (!isTreeUri || rootDocId.isNullOrBlank()) {
-      Log.w(SAF_LOG_TAG, "Folder validation failed: invalid tree URI (scheme=${treeUri.scheme})")
       return@withContext SafFolderValidationResult.Invalid(
-        "URI yang dipilih bukan folder SAF yang valid. Silakan pilih ulang folder."
+        SafDiagnostics.formatDiagnosticError(
+          "4A_VALIDATE_URI_INVALID",
+          "URI yang dipilih bukan folder SAF yang valid (isTreeUri=$isTreeUri, rootDocId=$rootDocId).",
+        )
       )
     }
 
-    if (grantedFlags != null) {
+    val persistCallOk = if (grantedFlags != null) {
       takePersistablePermissionFromFlags(treeUri, grantedFlags)
     } else {
       takePersistableReadWritePermission(treeUri)
@@ -250,45 +283,66 @@ class SafVideoScannerRepository(
 
     val persistedRead = hasPersistedReadPermission(treeUri)
     val persistedWrite = hasPersistedWritePermission(treeUri)
-    Log.d(
-      SAF_LOG_TAG,
-      "Permission check: persistedRead=$persistedRead, persistedWrite=$persistedWrite, authority=${treeUri.authority}",
+    SafDiagnostics.markStage(
+      "3C_PERMISSION_VERIFY",
+      "persistCallOk=$persistCallOk persistedRead=$persistedRead persistedWrite=$persistedWrite",
     )
 
     val resolver = context.contentResolver
     val childrenUri = try {
       DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
     } catch (t: Throwable) {
-      Log.w(SAF_LOG_TAG, "Failed to build child documents URI: ${t.javaClass.simpleName}")
+      SafDiagnostics.logError("4B_BUILD_CHILDREN_URI_EX", "rootDocId=$rootDocId", t)
       return@withContext SafFolderValidationResult.Invalid(
-        "Penyedia dokumen tidak mendukung struktur folder SAF ini (${t.javaClass.simpleName})."
+        SafDiagnostics.formatDiagnosticError(
+          "4B_BUILD_CHILDREN_URI_EX",
+          "Penyedia dokumen gagal membentuk URI daftar folder.",
+          t,
+        )
       )
     }
 
+    SafDiagnostics.markStage("4B_PROBE_QUERY_START", "childrenUri=$childrenUri")
     val probeProjection = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
     val accessOutcome: String? = try {
       val cursor = resolver.query(childrenUri, probeProjection, null, null, null)
       if (cursor == null) {
-        Log.w(SAF_LOG_TAG, "Folder validation probe returned null cursor")
-        "Akses folder gagal: penyedia penyimpanan tidak mengembalikan daftar isi folder."
+        SafDiagnostics.logWarn("4C_PROBE_QUERY_NULL_CURSOR", "childrenUri=$childrenUri")
+        SafDiagnostics.formatDiagnosticError(
+          "4C_PROBE_QUERY_NULL_CURSOR",
+          "Akses folder gagal: penyedia penyimpanan mengembalikan cursor kosong.",
+        )
       } else {
         cursor.use { c ->
-          val childCount = runCatching { c.count }.getOrDefault(0)
-          Log.d(SAF_LOG_TAG, "Folder validation probe succeeded: immediateChildCount=$childCount")
+          val childCount = runCatching { c.count }.getOrDefault(-1)
+          SafDiagnostics.markStage("4C_PROBE_QUERY_END", "cursorNonNull=true immediateChildCount=$childCount")
         }
         null
       }
     } catch (ce: kotlinx.coroutines.CancellationException) {
+      SafDiagnostics.logWarn("4C_PROBE_QUERY_CANCELLED", "Coroutine cancelled")
       throw ce
     } catch (se: SecurityException) {
-      Log.w(SAF_LOG_TAG, "Folder validation query threw SecurityException")
-      "Izin akses membaca folder ditolak oleh sistem atau penyedia penyimpanan."
+      SafDiagnostics.logError("4C_PROBE_QUERY_SECURITY_EX", "childrenUri=$childrenUri", se)
+      SafDiagnostics.formatDiagnosticError(
+        "4C_PROBE_QUERY_SECURITY_EX",
+        "Izin akses membaca folder ditolak oleh sistem atau penyedia penyimpanan.",
+        se,
+      )
     } catch (iae: IllegalArgumentException) {
-      Log.w(SAF_LOG_TAG, "Folder validation query threw IllegalArgumentException")
-      "URI folder tidak dapat dibaca oleh penyedia dokumen."
+      SafDiagnostics.logError("4C_PROBE_QUERY_ILLEGAL_ARG", "childrenUri=$childrenUri", iae)
+      SafDiagnostics.formatDiagnosticError(
+        "4C_PROBE_QUERY_ILLEGAL_ARG",
+        "URI folder tidak dapat dibaca oleh penyedia dokumen.",
+        iae,
+      )
     } catch (t: Throwable) {
-      Log.w(SAF_LOG_TAG, "Folder validation query threw ${t.javaClass.simpleName}")
-      "Folder tidak dapat diakses (${t.localizedMessage ?: t.javaClass.simpleName})."
+      SafDiagnostics.logError("4C_PROBE_QUERY_EX", "childrenUri=$childrenUri", t)
+      SafDiagnostics.formatDiagnosticError(
+        "4C_PROBE_QUERY_EX",
+        "Folder tidak dapat diakses saat validasi.",
+        t,
+      )
     }
 
     if (accessOutcome != null) {
@@ -296,6 +350,7 @@ class SafVideoScannerRepository(
     }
 
     val folderName = resolveFolderNameSafely(treeUri, rootDocId)
+    SafDiagnostics.markStage("4D_VALIDATE_SUCCESS", "folderName=$folderName")
     SafFolderValidationResult.Valid(
       rootDocumentId = rootDocId,
       folderName = folderName,
@@ -345,12 +400,21 @@ class SafVideoScannerRepository(
 
   override fun scanFolder(treeUri: Uri): Flow<ScanEvent> = flow {
     try {
-      Log.d(SAF_LOG_TAG, "Scan started: scheme=${treeUri.scheme}, authority=${treeUri.authority}")
+      SafDiagnostics.markStage("6A_SCAN_FLOW_START", "scheme=${treeUri.scheme} authority=${treeUri.authority}")
       val resolver = context.contentResolver
-      val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+      val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }
+        .onFailure { SafDiagnostics.logError("6A_SCAN_GET_ROOT_DOC_EX", "uri=$treeUri", it) }
+        .getOrNull()
       if (rootDocId.isNullOrBlank()) {
-        Log.w(SAF_LOG_TAG, "Scan aborted: invalid or empty tree document ID")
-        emit(ScanEvent.Failed("Akses folder perlu diperiksa: URI folder tidak valid atau izin belum diberikan."))
+        SafDiagnostics.logWarn("6A_SCAN_ROOT_DOC_BLANK", "uri=$treeUri")
+        emit(
+          ScanEvent.Failed(
+            SafDiagnostics.formatDiagnosticError(
+              "6A_SCAN_ROOT_DOC_BLANK",
+              "Akses folder perlu diperiksa: URI folder tidak valid atau izin belum diberikan.",
+            )
+          )
+        )
         return@flow
       }
 
@@ -378,13 +442,21 @@ class SafVideoScannerRepository(
         if (!visitedDirIds.add(currentDirId)) continue
 
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, currentDirId)
+        SafDiagnostics.markStage("6B_FOLDER_QUERY_START", "isRoot=${currentDirId == rootDocId}")
 
         try {
           val cursor = resolver.query(childrenUri, projection, null, null, null)
           if (cursor == null) {
             if (currentDirId == rootDocId && discoveredVideos.isEmpty()) {
-              Log.w(SAF_LOG_TAG, "Scan failed: root query returned null cursor")
-              emit(ScanEvent.Failed("Akses folder gagal: penyedia dokumen mengembalikan cursor kosong."))
+              SafDiagnostics.logWarn("6B_FOLDER_QUERY_NULL_CURSOR", "childrenUri=$childrenUri")
+              emit(
+                ScanEvent.Failed(
+                  SafDiagnostics.formatDiagnosticError(
+                    "6B_FOLDER_QUERY_NULL_CURSOR",
+                    "Akses folder gagal: penyedia dokumen mengembalikan cursor kosong.",
+                  )
+                )
+              )
               return@flow
             }
             continue
@@ -469,23 +541,25 @@ class SafVideoScannerRepository(
             }
           }
         } catch (ce: kotlinx.coroutines.CancellationException) {
+          SafDiagnostics.logWarn("6C_FOLDER_QUERY_CANCELLED", "isRoot=${currentDirId == rootDocId}")
           throw ce
         } catch (dirError: Throwable) {
+          SafDiagnostics.logError("6C_FOLDER_QUERY_EX", "isRoot=${currentDirId == rootDocId}", dirError)
           // If the root directory itself cannot be queried, fail cleanly; otherwise skip unreadable subfolder
           if (currentDirId == rootDocId && discoveredVideos.isEmpty()) {
-            val msg = when (dirError) {
+            val baseMsg = when (dirError) {
               is SecurityException -> "Akses folder perlu diperiksa: izin baca SAF ditolak."
-              else -> "Akses folder bermasalah: ${dirError.localizedMessage ?: "gagal membaca daftar file"}."
+              else -> "Akses folder bermasalah saat membaca daftar file."
             }
-            emit(ScanEvent.Failed(msg))
+            emit(ScanEvent.Failed(SafDiagnostics.formatDiagnosticError("6C_FOLDER_QUERY_EX", baseMsg, dirError)))
             return@flow
           }
         }
       }
 
-      Log.d(
-        SAF_LOG_TAG,
-        "Child documents read: totalRows=$totalChildRowsRead, matchedVideos=${discoveredVideos.size}, dirsVisited=${visitedDirIds.size}",
+      SafDiagnostics.markStage(
+        "6D_FOLDER_QUERY_END",
+        "totalRows=$totalChildRowsRead matchedVideos=${discoveredVideos.size} dirsVisited=${visitedDirIds.size}",
       )
 
       // Emit full discovered batch immediately before slower background duration inspection
@@ -497,6 +571,7 @@ class SafVideoScannerRepository(
         item.durationMs == null && item.loadErrorMessage == null && item.sizeBytes > 0L
       }
       if (missingIndices.isNotEmpty()) {
+        SafDiagnostics.markStage("7A_DURATION_SCAN_START", "missingCount=${missingIndices.size}")
         val semaphore = Semaphore(2)
         val prefsEditor = durationPrefs.edit()
         val batchSize = 16
@@ -539,16 +614,24 @@ class SafVideoScannerRepository(
           }
         }
         prefsEditor.apply()
+        SafDiagnostics.markStage("7B_DURATION_SCAN_END", "videos=${mutableList.size}")
         emit(ScanEvent.Completed(mutableList.toList()))
       } else {
+        SafDiagnostics.markStage("7B_SCAN_COMPLETED_FAST", "videos=${discoveredVideos.size}")
         emit(ScanEvent.Completed(discoveredVideos.toList()))
       }
     } catch (ce: kotlinx.coroutines.CancellationException) {
+      SafDiagnostics.logWarn("6E_SCAN_CANCELLED", "Scan flow cancelled")
       throw ce
     } catch (unexpected: Throwable) {
+      SafDiagnostics.logError("6E_SCAN_UNEXPECTED_EX", "Unhandled exception in scanFolder", unexpected)
       emit(
         ScanEvent.Failed(
-          "Akses folder perlu diperiksa: ${unexpected.localizedMessage ?: "terjadi kesalahan saat memuat folder"}"
+          SafDiagnostics.formatDiagnosticError(
+            "6E_SCAN_UNEXPECTED_EX",
+            "Terjadi kesalahan saat memindai folder.",
+            unexpected,
+          )
         )
       )
     }
@@ -1036,12 +1119,15 @@ class SafVideoScannerRepository(
       } else {
         DurationExtractOutcome.EmptyOrUnknown
       }
-    } catch (_: SecurityException) {
+    } catch (se: SecurityException) {
+      SafDiagnostics.logError("7_DURATION_SECURITY_EX", "uri=$uri", se)
       DurationExtractOutcome.Failed("Izin baca video ditolak")
-    } catch (_: OutOfMemoryError) {
+    } catch (oom: OutOfMemoryError) {
+      SafDiagnostics.logError("7_DURATION_OOM", "uri=$uri", oom)
       // Do not crash on large/4K headers; still allow item in list
       DurationExtractOutcome.EmptyOrUnknown
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      SafDiagnostics.logError("7_DURATION_EX", "uri=$uri", t)
       DurationExtractOutcome.EmptyOrUnknown
     } finally {
       runCatching { retriever.release() }
