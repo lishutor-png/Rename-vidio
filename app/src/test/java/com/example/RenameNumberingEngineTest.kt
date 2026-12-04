@@ -122,4 +122,54 @@ class RenameNumberingEngineTest {
     assertNull(RenameNumberingEngine.extractUsedNumberForTag("OtherTag_001.mp4", "Tutorial"))
     assertEquals(12, RenameNumberingEngine.extractUsedNumberForTag("tutorial_012.avi", "Tutorial"))
   }
+
+  @Test
+  fun `episode number extraction handles standard separators leading zeros and 5 digit episodes`() {
+    assertEquals(2, RenameNumberingEngine.extractEpisodeNumber("Episode_002.mp4"))
+    assertEquals(5, RenameNumberingEngine.extractEpisodeNumber("Episode-005.mp4"))
+    assertEquals(23, RenameNumberingEngine.extractEpisodeNumber("Episode 023.mp4"))
+    assertEquals(1, RenameNumberingEngine.extractEpisodeNumber("Seri_1.mkv"))
+    assertEquals(12345, RenameNumberingEngine.extractEpisodeNumber("Seri_12345.mp4"))
+  }
+
+  @Test
+  fun `trailing episode regex safely parses multi-number filenames without PatternSyntaxException`() {
+    val under = RenameNumberingEngine.inspectEpisodeNumber("Seri_2025_002.mp4")
+    assertEquals(2, under.detectedNumber)
+    assertTrue(under.isAmbiguous)
+
+    val dash = RenameNumberingEngine.inspectEpisodeNumber("Clip-01-005.mkv")
+    assertEquals(5, dash.detectedNumber)
+    assertTrue(dash.isAmbiguous)
+
+    val space = RenameNumberingEngine.inspectEpisodeNumber("Video 10 023 1080p.mp4")
+    assertEquals(23, space.detectedNumber)
+    assertTrue(space.isAmbiguous)
+  }
+
+  @Test
+  fun `extensions and non-numbered names do not crash or misidentify extensions as episodes`() {
+    assertNull(RenameNumberingEngine.extractEpisodeNumber("Video_Liburan.mp4"))
+    assertNull(RenameNumberingEngine.extractEpisodeNumber("Rekaman.3gp"))
+    assertNull(RenameNumberingEngine.extractEpisodeNumber("Movie_1080p_x264.mp4"))
+
+    val missing = RenameNumberingEngine.inspectEpisodeNumber("Clip_Tanpa_Nomor.mkv")
+    assertNull(missing.detectedNumber)
+    assertFalse(missing.isAmbiguous)
+  }
+
+  @Test
+  fun `bulk rename detects duplicate resolved episode numbers in same folder`() {
+    val config = com.example.model.BulkRenameConfig(
+      sourceTagId = null,
+      basePrefix = "Seri",
+      numberingStyle = com.example.model.NumberingStyle.KEEP_ORIGINAL_EPISODE,
+      targetVideos = listOf(
+        video("a", "Episode_002.mp4"),
+        video("b", "Seri_2.mp4"),
+      ),
+    )
+    val plan = RenameNumberingEngine.buildFlexibleBulkRenamePlan(config)
+    assertTrue(plan.conflicts.any { it.contains("ganda", ignoreCase = true) })
+  }
 }

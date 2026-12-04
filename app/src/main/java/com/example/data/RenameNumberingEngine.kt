@@ -18,6 +18,12 @@ object RenameNumberingEngine {
 
   const val TEMP_RENUMBER_PREFIX = "__lish_tmp_"
 
+  private val RESOLUTION_TOKEN_REGEX = Regex("(?i)(?<![A-Za-z0-9])(?:2160|1440|1080|720|480|360)[pi](?![A-Za-z0-9])")
+  private val CODEC_TOKEN_REGEX = Regex("(?i)(?<![A-Za-z0-9])(?:4k|8k|x264|x265|h\\.?264|h\\.?265|av1|aac|mp3|60fps|30fps)(?![A-Za-z0-9])")
+  private val EXPLICIT_EPISODE_REGEX = Regex("(?i)(?:episode|eps?|ep|part|bagian|bab|sesi|s\\d+e)[-\\s._]*0*(\\d{1,5})(?![0-9])")
+  private val NUMERIC_TOKEN_REGEX = Regex("(?<![0-9])0*(\\d{1,8})(?![0-9])")
+  private val TRAILING_EPISODE_REGEX = Regex("""[-_\s]0*(\d{1,5})$""")
+
   fun isTemporaryRenumberName(fileName: String): Boolean {
     return fileName.trim().startsWith(TEMP_RENUMBER_PREFIX, ignoreCase = true)
   }
@@ -79,12 +85,12 @@ object RenameNumberingEngine {
 
     // Strip common codec/resolution tokens so they aren't mistaken for episode numbers
     val cleaned = baseName
-      .replace(Regex("(?i)\\b(?:2160|1440|1080|720|480|360)[pi]\\b"), " ")
-      .replace(Regex("(?i)\\b(?:4k|8k|x264|x265|h\\.?264|h\\.?265|av1|aac|mp3|60fps|30fps)\\b"), " ")
+      .replace(RESOLUTION_TOKEN_REGEX, " ")
+      .replace(CODEC_TOKEN_REGEX, " ")
+      .trim()
 
     // 1) Explicit episode markers take highest priority
-    val explicitRegex = Regex("(?i)(?:episode|eps?|ep|part|bagian|bab|sesi|s\\d+e)[\\s._-]*0*(\\d{1,5})\\b")
-    val explicitNums = explicitRegex.findAll(cleaned)
+    val explicitNums = EXPLICIT_EPISODE_REGEX.findAll(cleaned)
       .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { n -> n >= 1 } }
       .distinct()
       .toList()
@@ -101,7 +107,7 @@ object RenameNumberingEngine {
     }
 
     // 2) Scan standalone numeric groups
-    val allTokenMatches = Regex("(?<![0-9])0*(\\d{1,8})(?![0-9])")
+    val allTokenMatches = NUMERIC_TOKEN_REGEX
       .findAll(cleaned)
       .mapNotNull { match ->
         val raw = match.groupValues.getOrNull(1).orEmpty()
@@ -125,7 +131,11 @@ object RenameNumberingEngine {
     }
 
     if (compactCandidates.size > 1) {
-      val preferred = Regex("[_-\\s]0*(\\d{1,5})$").find(cleaned)?.groupValues?.getOrNull(1)?.toIntOrNull()
+      val preferred = TRAILING_EPISODE_REGEX.find(cleaned)
+        ?.groupValues
+        ?.getOrNull(1)
+        ?.toIntOrNull()
+        ?.takeIf { it >= 1 }
         ?: compactCandidates.last()
       return EpisodeInspectionResult(
         detectedNumber = preferred,
@@ -138,7 +148,7 @@ object RenameNumberingEngine {
     val single = compactCandidates.first()
     val rawSingleToken = allTokenMatches.first { it.second == single }.first
     if (rawSingleToken.length == 4 && single in 1900..2099 &&
-      !Regex("(?i)(?:vid|video|clip)[\\s._-]*$rawSingleToken").containsMatchIn(cleaned)
+      !Regex("(?i)(?:vid|video|clip)[-\\s._]*$rawSingleToken").containsMatchIn(cleaned)
     ) {
       return EpisodeInspectionResult(
         detectedNumber = single,
@@ -160,7 +170,7 @@ object RenameNumberingEngine {
     val cleanTag = tagName.trim()
     if (cleanTag.isEmpty()) return null
     val pattern = Regex(
-      pattern = "^${Regex.escape(cleanTag)}[\\s_-]+(\\d+)(?:\\.[^.]+)?$",
+      pattern = "^${Regex.escape(cleanTag)}[-_\\s]+(\\d+)(?:\\.[^.]+)?$",
       option = RegexOption.IGNORE_CASE,
     )
     val match = pattern.matchEntire(fileName.trim()) ?: return null
