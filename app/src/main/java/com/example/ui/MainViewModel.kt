@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -13,6 +14,7 @@ import com.example.data.PreferencesStore
 import com.example.data.RenameNumberingEngine
 import com.example.data.RoomTagRepository
 import com.example.data.SafDeleteResult
+import com.example.data.SafFolderValidationResult
 import com.example.data.SafRenameResult
 import com.example.data.SafVideoScannerRepository
 import com.example.data.ScanEvent
@@ -69,6 +71,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+
+private const val VM_SAF_LOG_TAG = "LishSafViewModel"
 
 data class MainUiState(
   val folderInfo: FolderInfo? = null,
@@ -191,9 +195,12 @@ class MainViewModel(
   private val bulkRenameFlowStateFlow = MutableStateFlow<BulkRenameFlowState>(BulkRenameFlowState.Idle)
   private val tagBackupFlowStateFlow = MutableStateFlow<TagBackupFlowState>(TagBackupFlowState.Idle)
 
+  private var restoreJob: Job? = null
+  private var folderSelectionJob: Job? = null
   private var scanJob: Job? = null
   private var renameJob: Job? = null
   private var deleteJob: Job? = null
+  private var lastSelectionKey: String? = null
 
   private val twoStageCoordinator by lazy {
     TwoStageRenumberCoordinator(
@@ -513,11 +520,12 @@ class MainViewModel(
   }
 
   private fun restoreLastFolderIfAvailable() {
-    viewModelScope.launch {
+    restoreJob?.cancel()
+    restoreJob = viewModelScope.launch {
       val prefs = runCatching { preferencesStore.preferencesFlow.first() }.getOrNull()
       val savedFolder = prefs?.lastFolder ?: return@launch
       val uri = runCatching { Uri.parse(savedFolder.treeUriString) }.getOrNull()
-      if (uri == null) {
+      if (uri == null || uri == Uri.EMPTY || savedFolder.treeUriString.isBlank()) {
         hasWritePermissionFlow.value = false
         scanStatusFlow.value = ScanStatus.Error(
           "Akses folder \"${savedFolder.displayName}\" perlu diperiksa. Pilih ulang folder tanpa menghapus data."
@@ -556,50 +564,92 @@ class MainViewModel(
     }
   }
 
-  fun onFolderSelected(treeUri: Uri) {
-    viewModelScope.launch {
-      bannerMessageFlow.value = null
-      selectedVideoUrisFlow.value = emptySet()
-      renameFlowStateFlow.value = RenameFlowState.Idle
-      renumberFlowStateFlow.value = RenumberFlowState.Idle
-      bulkRenameFlowStateFlow.value = BulkRenameFlowState.Idle
-      individualRenameStateFlow.value = IndividualRenameFlowState.Idle
-      deleteFlowStateFlow.value = DeleteFlowState.Idle
-      homePreviewVideoKeyFlow.value = null
-      reorderPreviewVideoKeyFlow.value = null
-      selectedGroupFilterFlow.value = GroupFilter.All
-      workingOrderByTagFlow.value = emptyMap()
-      dismissedGapTagsFlow.value = emptySet()
+  fun reportFolderPickerError(message: String) {
+    Log.w(VM_SAF_LOG_TAG, "Folder picker error reported")
+    scanStatusFlow.value = ScanStatus.Error(message)
+    bannerMessageFlow.value = message
+  }
 
-      val (hasRead, hasWrite, folderName) = withContext(ioDispatcher) {
-        val writeGranted = runCatching {
-          videoScanner.takePersistableReadWritePermission(treeUri)
-        }.getOrDefault(false)
-        val read = runCatching {
-          videoScanner.hasPersistedReadPermission(treeUri)
-        }.getOrDefault(false)
-        val write = writeGranted || runCatching {
-          videoScanner.hasPersistedWritePermission(treeUri)
-        }.getOrDefault(false)
-        val resolvedName = runCatching {
-          videoScanner.resolveFolderName(treeUri)
-        }.getOrDefault("Folder Video")
-        Triple(read, write, resolvedName)
+  @JvmOverloads
+  fun onFolderSelected(treeUri: Uri, grantedFlags: Int? = null) {
+    val selectionKey = "${treeUri}_${grantedFlags ?: -1}"
+    if (folderSelectionJob?.isActive == true && lastSelectionKey == selectionKey) {
+      Log.d(VM_SAF_LOG_TAG, "Duplicate folder selection ignored while active")
+      return
+    }
+    lastSelectionKey = selectionKey
+
+    Log.d(
+      VM_SAF_LOG_TAG,
+      "Folder URI received: scheme=${treeUri.scheme}, authority=${treeUri.authority}, hasGrantedFlags=${grantedFlags != null}",
+    )
+
+    // Cancel any startup restore or previous selection/scan so there are never competing scans
+    restoreJob?.cancel()
+    folderSelectionJob?.cancel()
+    scanJob?.cancel()
+
+    folderSelectionJob = viewModelScope.launch {
+      if (treeUri == Uri.EMPTY || treeUri.toString().isBlank()) {
+        reportFolderPickerError("URI folder kosong atau tidak valid. Silakan pilih folder video lagi.")
+        return@launch
       }
 
-      hasWritePermissionFlow.value = hasWrite
-
-      if (!hasRead) {
-        bannerMessageFlow.value = "Izin permanen tidak tersedia; folder tetap dicoba dibuka dalam sesi ini."
-      } else if (!hasWrite) {
-        bannerMessageFlow.value =
-          "Folder dibuka dalam mode baca saja karena penyedia penyimpanan tidak memberi izin tulis."
+      val validation = withContext(ioDispatcher) {
+        runCatching {
+          videoScanner.validateFolderAccess(treeUri, grantedFlags)
+        }.getOrElse { error ->
+          if (error is CancellationException) throw error
+          Log.w(VM_SAF_LOG_TAG, "validateFolderAccess threw ${error.javaClass.simpleName}")
+          SafFolderValidationResult.Invalid(
+            "Gagal memvalidasi akses folder (${error.localizedMessage ?: error.javaClass.simpleName}). Data Anda tetap aman."
+          )
+        }
       }
 
-      runCatching {
-        preferencesStore.saveLastFolder(treeUri.toString(), folderName)
+      when (validation) {
+        is SafFolderValidationResult.Invalid -> {
+          Log.w(VM_SAF_LOG_TAG, "Folder validation rejected selection; preserving saved state and user data")
+          scanStatusFlow.value = ScanStatus.Error(validation.message)
+          bannerMessageFlow.value = validation.message
+          return@launch
+        }
+        is SafFolderValidationResult.Valid -> {
+          Log.d(
+            VM_SAF_LOG_TAG,
+            "Folder validation succeeded: persistedRead=${validation.hasPersistedRead}, persistedWrite=${validation.hasPersistedWrite}",
+          )
+          bannerMessageFlow.value = null
+          selectedVideoUrisFlow.value = emptySet()
+          renameFlowStateFlow.value = RenameFlowState.Idle
+          renumberFlowStateFlow.value = RenumberFlowState.Idle
+          bulkRenameFlowStateFlow.value = BulkRenameFlowState.Idle
+          individualRenameStateFlow.value = IndividualRenameFlowState.Idle
+          deleteFlowStateFlow.value = DeleteFlowState.Idle
+          homePreviewVideoKeyFlow.value = null
+          reorderPreviewVideoKeyFlow.value = null
+          selectedGroupFilterFlow.value = GroupFilter.All
+          workingOrderByTagFlow.value = emptyMap()
+          dismissedGapTagsFlow.value = emptySet()
+
+          hasWritePermissionFlow.value = validation.hasPersistedWrite
+          if (!validation.hasPersistedRead) {
+            bannerMessageFlow.value =
+              "Izin permanen tidak diberikan oleh penyedia; folder dibuka untuk sesi saat ini."
+          } else if (!validation.hasPersistedWrite) {
+            bannerMessageFlow.value =
+              "Folder dibuka dalam mode baca saja karena penyedia penyimpanan tidak memberi izin tulis."
+          }
+
+          runCatching {
+            preferencesStore.saveLastFolder(treeUri.toString(), validation.folderName)
+          }.onFailure { err ->
+            Log.w(VM_SAF_LOG_TAG, "Failed saving last folder prefs: ${err.javaClass.simpleName}")
+          }
+
+          startScanningFolder(treeUri)
+        }
       }
-      startScanningFolder(treeUri)
     }
   }
 

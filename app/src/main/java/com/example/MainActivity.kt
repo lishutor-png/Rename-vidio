@@ -1,7 +1,12 @@
 package com.example
 
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Base64
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -39,6 +44,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -66,6 +74,7 @@ import com.example.ui.theme.NavyVoid
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextWhite
 
+private const val SAF_PICKER_LOG_TAG = "LishSafPicker"
 private const val ROUTE_HOME = "home"
 private const val ROUTE_REORDER = "reorder"
 private const val ROUTE_TAGS = "tags"
@@ -102,11 +111,51 @@ fun LishNameVidioApp(
   val gridState = rememberLazyGridState()
   val listState = rememberLazyListState()
 
+  var lastPickerLaunchMs by remember { mutableLongStateOf(0L) }
+
   val folderPickerLauncher = rememberLauncherForActivityResult(
-    contract = ActivityResultContracts.OpenDocumentTree()
-  ) { treeUri ->
-    if (treeUri != null) {
-      viewModel.onFolderSelected(treeUri)
+    contract = ActivityResultContracts.StartActivityForResult()
+  ) { result ->
+    val resultCode = result.resultCode
+    val resultIntent = result.data
+    val treeUri = resultIntent?.data
+    val grantedFlags = resultIntent?.flags ?: 0
+    Log.d(
+      SAF_PICKER_LOG_TAG,
+      "Picker result received: resultCode=$resultCode, hasData=${resultIntent != null}, hasUri=${treeUri != null && treeUri != Uri.EMPTY}, flags=0x${grantedFlags.toString(16)}",
+    )
+    if (resultCode != Activity.RESULT_OK) {
+      return@rememberLauncherForActivityResult
+    }
+    if (treeUri == null || treeUri == Uri.EMPTY || treeUri.toString().isBlank()) {
+      viewModel.reportFolderPickerError(
+        "URI folder dari pemilih sistem kosong atau tidak valid. Silakan pilih folder lagi."
+      )
+      return@rememberLauncherForActivityResult
+    }
+    viewModel.onFolderSelected(treeUri, grantedFlags)
+  }
+
+  val launchFolderPicker: () -> Unit = {
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastPickerLaunchMs > 450L) {
+      lastPickerLaunchMs = now
+      val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+        addFlags(
+          Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+        )
+      }
+      runCatching {
+        folderPickerLauncher.launch(intent)
+      }.onFailure { err ->
+        Log.e(SAF_PICKER_LOG_TAG, "Failed launching SAF picker: ${err.javaClass.simpleName}")
+        viewModel.reportFolderPickerError(
+          "Pemilih folder sistem gagal dibuka (${err.localizedMessage ?: err.javaClass.simpleName})."
+        )
+      }
     }
   }
 
@@ -190,7 +239,7 @@ fun LishNameVidioApp(
                 thumbnailLoader = viewModel.thumbnailLoader,
                 gridState = gridState,
                 listState = listState,
-                onPickFolder = { folderPickerLauncher.launch(null) },
+                onPickFolder = launchFolderPicker,
                 onRefreshFolder = { viewModel.rescanCurrentFolder() },
                 onSearchQueryChanged = viewModel::onSearchQueryChanged,
                 onSortFieldSelected = viewModel::onSortFieldSelected,
@@ -260,7 +309,7 @@ fun LishNameVidioApp(
                 onPrepareSequentialRenumber = viewModel::prepareSequentialRenumberPreview,
                 onConfirmSequentialRenumber = viewModel::confirmAndExecuteSequentialRenumber,
                 onDismissRenumberFlow = viewModel::dismissRenumberFlow,
-                onPickFolder = { folderPickerLauncher.launch(null) },
+                onPickFolder = launchFolderPicker,
                 onPlayVideo = { video ->
                   viewModel.requestOpenPlayer(video) { validatedVideo ->
                     navigateToPlayer(validatedVideo)

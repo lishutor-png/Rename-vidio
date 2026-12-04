@@ -230,7 +230,19 @@ class VideoThumbnailLoader(
     // 2. Fall back to MediaMetadataRetriever scaled frame extraction
     val retriever = MediaMetadataRetriever()
     return try {
-      retriever.setDataSource(context, uri)
+      var dataSourceSet = false
+      if (!uri.scheme.equals("file", ignoreCase = true)) {
+        val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+        if (pfd != null) {
+          pfd.use { descriptor ->
+            retriever.setDataSource(descriptor.fileDescriptor)
+          }
+          dataSourceSet = true
+        }
+      }
+      if (!dataSourceSet) {
+        retriever.setDataSource(context, uri)
+      }
       val rawFrame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
         retriever.getScaledFrameAtTime(
           1_000_000L,
@@ -291,9 +303,6 @@ class VideoThumbnailLoader(
       if (isHardware) {
         // Copy hardware bitmap to software RGB_565 safely before scaling/saving
         val softCopy = bitmap.copy(Bitmap.Config.RGB_565, false) ?: return null
-        if (softCopy !== bitmap) {
-          runCatching { bitmap.recycle() }
-        }
         if (softCopy.width <= THUMB_MAX_WIDTH && softCopy.height <= THUMB_MAX_HEIGHT) {
           softCopy
         } else {
@@ -304,7 +313,6 @@ class VideoThumbnailLoader(
             Rect(0, 0, targetW, targetH),
             null,
           )
-          runCatching { softCopy.recycle() }
           out
         }
       } else {
@@ -315,9 +323,6 @@ class VideoThumbnailLoader(
           Rect(0, 0, targetW, targetH),
           null,
         )
-        if (out !== bitmap) {
-          runCatching { bitmap.recycle() }
-        }
         out
       }
     } catch (_: OutOfMemoryError) {
